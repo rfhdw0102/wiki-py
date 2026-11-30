@@ -1,3 +1,4 @@
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -311,3 +312,63 @@ def test_http_cancellation_is_available_during_synchronous_question_post(
         assert response.json()["detail"]["message"] == "Question run was cancelled"
         with Session(engine) as db:
             assert db.scalar(select(ConversationMessage.id)) is None
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_preview_is_scoped_and_never_published_without_final_answer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stop: bool,
+) -> None:
+    engine = create_engine(f"sqlite+pysqlite:///{tmp_path / 'answer-preview.db'}")
+    Base.metadata.create_all(engine)
+    monkeypatch.setattr(questions, "ModelFactory", FakeModelFactory)
+    monkeypatch.setattr(FakeModelFactory, "model", FakeModel())
+    original_answer = questions.WikiAnswerer.answer
+
+    with Session(engine, expire_on_commit=False) as db:
+        owner, wiki = seed_wiki(db)
+        other = make_user(db, "other-preview@qq.com")
+        db.commit()
+
+        def verify_preview(answerer, question, hits, *, layer, on_preview=None):
+            assert on_preview is not None
+            on_preview("草稿第一段")
+            with Session(engine) as reader:
+                status = questions.get_question_request("live", owner, wiki, reader)
+                assert status is not None and status["answer"] is None
+                run_id = str(status["id"])
+                with pytest.raises(HTTPException) as forbidden:
+                    questions.stream_answer_preview(run_id, other, wiki, reader)
+                assert forbidden.value.status_code == 404
+                response = questions.stream_answer_preview(run_id, owner, wiki, reader)
+                assert response.headers["x-accel-buffering"] == "no"
+
+                async def consume() -> None:
+                    assert await anext(response.body_iterator) == ": connected\n\n"
+                    assert await anext(response.body_iterator) == 'data: {"text": "草稿第一段"}\n\n'
+                    if stop:
+                        questions.cancel_question(run_id, owner, wiki, reader)
+                        with pytest.raises(StopAsyncIteration):
+                            await anext(response.body_iterator)
+                    else:
+                        await response.body_iterator.aclose()
+
+                asyncio.run(consume())
+                assert reader.scalar(select(ConversationMessage.id)) is None
+            if stop:
+                on_preview("停止之后的草稿不能保存")
+            return original_answer(answerer, question, hits, layer=layer)
+
+        monkeypatch.setattr(questions.WikiAnswerer, "answer", verify_preview)
+        payload = WikiQuestionRequest(query="Safety?", request_id="live")
+        if stop:
+            with pytest.raises(HTTPException) as cancelled:
+                questions.ask_question(payload, owner, wiki, db)
+            assert cancelled.value.status_code == 409
+            assert db.scalar(select(ConversationMessage.id)) is None
+        else:
+            result = questions.ask_question(payload, owner, wiki, db)
+            assert result["answer"] != "草稿第一段"
+            assert db.scalar(select(ConversationMessage.id)) is not None
+        run = db.scalar(select(QuestionRun).where(QuestionRun.request_id == "live"))
+        assert run is not None
+        assert questions.ANSWER_PREVIEW_KEY not in run.checkpoint_json

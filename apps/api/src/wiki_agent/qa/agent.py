@@ -195,6 +195,7 @@ class KnowledgeQuestionAgent:
         checkpoint: AgentCheckpoint | None = None,
         on_checkpoint: Callable[[AgentCheckpoint], None] | None = None,
         before_step: Callable[[], None] | None = None,
+        on_preview: Callable[[str], None] | None = None,
     ) -> AgentOutcome:
         if plan.needs_clarification:
             clarification = plan.clarification_question
@@ -369,7 +370,9 @@ class KnowledgeQuestionAgent:
         layer = "hybrid" if len(layers) > 1 else str(next(iter(layers), "wiki"))
         if state.phase == "answering":
             check()
-            state.answer = WikiAnswerer(self.model).answer(question, evidence, layer=layer)
+            state.answer = WikiAnswerer(self.model).answer(
+                question, evidence, layer=layer, on_preview=on_preview,
+            )
             check()
             state.phase = "completed"
             save()

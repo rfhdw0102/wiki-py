@@ -1,12 +1,19 @@
+import asyncio
+import json
 import logging
+from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from time import monotonic
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from wiki_agent.api.dependencies import CurrentUser, CurrentWiki, DbSession, require_feature
 from wiki_agent.api.schemas import WikiQuestionRequest
@@ -36,6 +43,7 @@ router = APIRouter(prefix="/questions", tags=["questions"])
 logger = logging.getLogger(__name__)
 NEW_CONVERSATION_TITLE = "新对话"
 RUN_STALE_AFTER = timedelta(minutes=5)
+ANSWER_PREVIEW_KEY = "answer_preview"
 
 
 class QuestionEvidenceView(BaseModel):
@@ -343,6 +351,7 @@ def _complete_run(
     run.stage = "completed"
     run.message_id = assistant_message.id
     run.answer_json = response
+    run.checkpoint_json = _without_preview(run.checkpoint_json)
     run.standalone_question = outcome.standalone_question
     run.tool_trace = list(outcome.trace)
     if outcome.clarification_question is None:
@@ -374,6 +383,12 @@ def _execute_run(
 ) -> dict[str, object]:
     token = run.lease_token
     run_id, wiki_id, user_id = run.id, run.wiki_id, run.user_id
+
+    def save_preview(text: str) -> None:
+        _check_lease(db, run, token)
+        run.checkpoint_json = {**run.checkpoint_json, ANSWER_PREVIEW_KEY: text}
+        db.commit()
+
     try:
         options = WikiQuestionRequest.model_validate({"query": run.question, **run.options_json})
         model = ModelFactory(db, get_settings(), run.user_id).chat(profile_id)
@@ -418,7 +433,9 @@ def _execute_run(
             evidence = _stored_evidence(run)
             layers = {hit.metadata.get("layer", "wiki") for hit in evidence}
             layer = "hybrid" if len(layers) > 1 else str(next(iter(layers), "wiki"))
-            answer = WikiAnswerer(model).answer(run.question, evidence, layer=layer)
+            answer = WikiAnswerer(model).answer(
+                run.question, evidence, layer=layer, on_preview=save_preview,
+            )
             outcome = AgentOutcome(
                 answer=answer,
                 evidence=evidence,
@@ -463,6 +480,7 @@ def _execute_run(
                 checkpoint=checkpoint.agent,
                 on_checkpoint=save_agent,
                 before_step=before_step,
+                on_preview=save_preview,
             )
         if degraded:
             outcome = replace(outcome, degradations=[*outcome.degradations, *degraded])
@@ -497,12 +515,12 @@ def _execute_run(
                     else f"{type(exc).__name__}: question processing failed"
                 ),
             )
-            .returning(QuestionRun.id)
+            .returning(QuestionRun.checkpoint_json)
             .execution_options(synchronize_session=False)
-        )
-        did_mark = marked.scalar_one_or_none() is not None
+        ).scalar_one_or_none()
+        _discard_preview(db, run_id, marked)
         db.commit()
-        if not did_mark:
+        if marked is None:
             status = db.scalar(select(QuestionRun.status).where(QuestionRun.id == run_id))
             raise HTTPException(
                 status_code=409,
@@ -651,6 +669,67 @@ def get_question_run(
     return _run_view(db, run)
 
 
+def _without_preview(checkpoint: dict[str, object]) -> dict[str, object]:
+    return {key: value for key, value in checkpoint.items() if key != ANSWER_PREVIEW_KEY}
+
+
+def _discard_preview(db: Session, run_id: str, checkpoint: dict[str, object] | None) -> None:
+    if checkpoint is not None and ANSWER_PREVIEW_KEY in checkpoint:
+        db.execute(
+            update(QuestionRun).where(QuestionRun.id == run_id)
+            .values(checkpoint_json=_without_preview(checkpoint))
+        )
+
+
+@router.get("/runs/{run_id}/answer-preview")
+def stream_answer_preview(
+    run_id: str, user: CurrentUser, wiki: CurrentWiki, db: DbSession,
+) -> StreamingResponse:
+    run = _owned_run(db, run_id, user.id, wiki.id)
+    lease = run.lease_token
+    bind = db.get_bind()
+    db.rollback()
+
+    def read_preview() -> tuple[bool, str]:
+        # Do not keep a transaction or pooled connection open between events.
+        with Session(bind) as session:
+            row = session.execute(
+                select(QuestionRun.checkpoint_json).where(
+                    QuestionRun.id == run_id,
+                    QuestionRun.lease_token == lease,
+                    QuestionRun.status == "running",
+                    QuestionRun.stage == "answering",
+                )
+            ).one_or_none()
+        if row is None:
+            return False, ""
+        text = row[0].get(ANSWER_PREVIEW_KEY)
+        return True, text if isinstance(text, str) else ""
+
+    async def events() -> AsyncIterator[str]:
+        previous = ""
+        yield ": connected\n\n"
+        until = monotonic() + 30
+        heartbeat = monotonic() + 10
+        while monotonic() < until:
+            active, text = await run_in_threadpool(read_preview)
+            if not active:
+                return
+            if text and text != previous:
+                yield f"data: {json.dumps({'text': text}, ensure_ascii=False)}\n\n"
+                previous = text
+            elif monotonic() >= heartbeat:
+                yield ": keepalive\n\n"
+                heartbeat = monotonic() + 10
+            await asyncio.sleep(0.35)
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no"},
+    )
+
+
 def _run_view(db: DbSession, run: QuestionRun) -> dict[str, object]:
     conversation = db.get(Conversation, run.conversation_id)
     if conversation is None:
@@ -701,15 +780,17 @@ def cancel_question(
     db: DbSession,
 ) -> dict[str, object]:
     run = _owned_run(db, run_id, user.id, wiki.id)
-    db.execute(
+    checkpoint = db.execute(
         update(QuestionRun)
         .where(
             QuestionRun.id == run.id,
             QuestionRun.status.in_(["running", "failed"]),
         )
         .values(status="cancelled", stage="cancelled", error=None, lease_token=new_id())
+        .returning(QuestionRun.checkpoint_json)
         .execution_options(synchronize_session=False)
-    )
+    ).scalar_one_or_none()
+    _discard_preview(db, run_id, checkpoint)
     db.commit()
     db.refresh(run)
     return _run_view(db, run)
@@ -794,6 +875,7 @@ def resume_question(
     run.status = "running"
     run.error = None
     run.lease_token = new_id()
+    run.checkpoint_json = _without_preview(run.checkpoint_json)
     db.commit()
     return _execute_run(db, run, profile_id=profile_id, resume_evidence=resume_evidence)
 
