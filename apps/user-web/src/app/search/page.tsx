@@ -199,6 +199,7 @@ export default function SearchPage() {
     return () => {
       selectionVersion.current++;
       operationVersion.current++;
+      questionOperationRef.current?.operation.stopPreview();
     };
   }, []);
 
@@ -314,6 +315,7 @@ export default function SearchPage() {
     scope: string,
     submit?: () => ReturnType<typeof api.askWiki>
   ) {
+    questionOperationRef.current?.operation.stopPreview();
     const version = ++operationVersion.current;
     const savedPending = readPendingRuns(scope).find((item) => item.requestId === turn.requestId);
     let pending: PendingQuestion = {
@@ -339,6 +341,9 @@ export default function SearchPage() {
       runId: pending.runId,
       submit,
       isCurrent,
+      openPreview: api.streamQuestionPreview,
+      onPreview: (preview) => updateTurn(turn.id, { preview }),
+      onPreviewUnavailable: () => updateTurn(turn.id, { previewUnavailable: true }),
       lookup: (runId, signal) => runId
         ? api.getQuestionRun(runId, signal)
         : api.getQuestionRequest(pending.requestId, signal),
@@ -348,7 +353,9 @@ export default function SearchPage() {
         loadingRef.current = busy;
         postingRef.current = busy && !!submit;
         setLoading(busy);
-        updateTurn(turn.id, { loading: busy });
+        updateTurn(turn.id, { loading: busy, ...(!busy ? {
+          preview: undefined, previewUnavailable: undefined
+        } : {}) });
       },
       onError: (message) => {
         pending = { ...pending, error: message };
@@ -386,6 +393,8 @@ export default function SearchPage() {
           resumable: pending.resumable,
           answer: run.answer ?? undefined,
           error,
+          ...(run.status !== "running" || run.stage !== "answering" || run.resumable
+            ? { preview: undefined, previewUnavailable: undefined } : {}),
           ...(completed || cancelled ? { cancelError: undefined } : {})
         });
         if (completed) {
@@ -421,6 +430,8 @@ export default function SearchPage() {
           runId: response.run_id,
           status: "completed",
           stage: "completed",
+          preview: undefined,
+          previewUnavailable: undefined,
           resumable: false,
           error: undefined,
           cancelError: undefined
@@ -430,7 +441,7 @@ export default function SearchPage() {
       }
     });
     questionOperationRef.current = { turnId: turn.id, operation };
-    updateTurn(turn.id, { error: undefined });
+    updateTurn(turn.id, { error: undefined, preview: undefined, previewUnavailable: undefined });
     void operation.start();
     return operation;
   }
@@ -803,6 +814,17 @@ export default function SearchPage() {
                         {turn.status
                           ? `${["queued", "pending"].includes(turn.status.toLowerCase()) ? "排队中" : "运行中"}：${turn.stage || turn.status}`
                           : "正在查阅知识库…"}
+                      </div>
+                    ) : null}
+                    {turn.loading && !turn.answer && turn.preview ? (
+                      <section className="answer-preview" aria-label="回答草稿">
+                        <div className="answer-preview-label">生成中 · 尚未校验引用</div>
+                        <div className="assistant-answer">{turn.preview}</div>
+                      </section>
+                    ) : null}
+                    {turn.loading && !turn.answer && turn.previewUnavailable ? (
+                      <div className="answer-preview-label" role="status">
+                        实时预览已断开，仍在等待校验后的回答。
                       </div>
                     ) : null}
                     {turn.status && !turn.loading && !turn.error && !turn.answer && !turn.text ? (

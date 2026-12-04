@@ -7,6 +7,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
 import {
+  answerPreviews,
   cancelledQuestion,
   completedQuestion,
   createQuestionOperation,
@@ -65,7 +66,8 @@ const isAssistantBubble = (node) => ts.isJsxElement(node)
   );
 
 function harness(overrides = {}) {
-  const events = { runs: [], submissions: [], errors: [], cancelErrors: [], busy: [], cancelling: [] };
+  const events = { runs: [], submissions: [], errors: [], cancelErrors: [],
+    busy: [], cancelling: [], previews: [], previewFailures: [] };
   const operation = createQuestionOperation({
     lookup: async () => run("completed"),
     cancel: async () => run("cancelled"),
@@ -76,12 +78,80 @@ function harness(overrides = {}) {
     onCancelError: (value) => events.cancelErrors.push(value),
     onBusy: (value) => events.busy.push(value),
     onCancelling: (value) => events.cancelling.push(value),
+    onPreview: (value) => events.previews.push(value),
+    onPreviewUnavailable: () => events.previewFailures.push(true),
     attempts: 3,
     delay: tick,
     ...overrides
   });
   return { operation, events };
 }
+
+test("preview SSE handles chunk boundaries inside Chinese text and ignores the heartbeat", async () => {
+  const bytes = new TextEncoder().encode(': connected\n\ndata: {"text":"草稿"}\n\n');
+  const stream = new ReadableStream({
+    start(controller) {
+      for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+      controller.close();
+    }
+  });
+  assert.deepEqual(await Array.fromAsync(answerPreviews(stream)), ["草稿"]);
+});
+
+test("cancel aborts preview and prevents late draft or POST from replacing the stopped run", async () => {
+  const poll = deferred(), post = deferred();
+  let controller, signal;
+  const stream = new ReadableStream({ start(value) { controller = value; } });
+  const { operation, events } = harness({
+    lookup: async () => run("running", { stage: "answering" }),
+    submit: () => post.promise,
+    openPreview: async (_id, value) => { signal = value; return stream; },
+    delay: () => poll.promise
+  });
+  const started = operation.start();
+  await tick();
+  const encoder = new TextEncoder();
+  controller.enqueue(encoder.encode('data: {"text":"尚未校验"}\n\n'));
+  await tick();
+  assert.deepEqual(events.previews, ["尚未校验"]);
+  await operation.cancel();
+  assert.equal(signal.aborted, true);
+  controller.enqueue(encoder.encode('data: {"text":"迟到的草稿"}\n\n'));
+  poll.resolve();
+  post.resolve(submission);
+  await started;
+  await tick();
+  assert.deepEqual(events.previews, ["尚未校验"]);
+  assert.deepEqual(events.submissions, []);
+  assert.equal(events.runs.at(-1).status, "cancelled");
+});
+
+test("a broken preview stream does not block delivery of the validated answer", async () => {
+  const poll = deferred();
+  let calls = 0;
+  const { operation, events } = harness({
+    lookup: async () => ++calls === 1 ? run("running", { stage: "answering" }) : run("completed"),
+    openPreview: async () => { throw new Error("connection lost"); },
+    delay: () => poll.promise
+  });
+  const started = operation.start();
+  await tick();
+  assert.deepEqual(events.previewFailures, [true]);
+  assert.deepEqual(events.errors, []);
+  poll.resolve();
+  await started;
+  assert.equal(events.runs.at(-1).answer.answer, "Answer");
+});
+
+test("only an active preview is shown and it is clearly marked as unchecked plain text", async () => {
+  const render = await renderPageFragment(isAssistantBubble);
+  const turn = { id: "turn", loading: true, preview: "<b>草稿</b>" };
+  const preview = render({ turn });
+  assert.match(preview, /尚未校验引用/);
+  assert.match(preview, /&lt;b&gt;草稿&lt;\/b&gt;/);
+  assert.doesNotMatch(render({ turn: { ...turn, loading: false } }), /草稿/);
+  assert.doesNotMatch(render({ turn: { ...turn, answer: { answer: "最终" } } }), /草稿/);
+});
 
 test("request polling discovers the run and title and permits cancel before synchronous POST returns", async () => {
   const post = deferred(), delay = deferred();

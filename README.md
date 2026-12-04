@@ -397,6 +397,10 @@ Interactive API documentation is available at `http://localhost:8000/docs`.
   span. Older answers without inline citation markers still have reference cards
   when the saved evidence includes a target. When no evidence is found, the UI
   explains the limitation in Chinese and suggests clarifying or importing sources.
+  When the model streams the final answer, the browser shows an unverified,
+  plain-text preview over SSE. Only the completed, citation-validated answer
+  replaces the preview and enters conversation history. Preview disconnections
+  do not cancel the run; status polling still delivers the final answer.
 - `POST /api/v1/questions/conversations` creates an empty conversation in the selected
   Wiki. On its first question, the answer model generates a concise title in the user's
   language before retrieval; it is saved immediately and sent to the browser in run status

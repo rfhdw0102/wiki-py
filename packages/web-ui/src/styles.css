@@ -2056,6 +2056,17 @@ button.chat-conversation-title {
 }
 
 .assistant-answer.wiki-rendered { white-space: normal; }
+.answer-preview {
+  border-left: 2px solid var(--line);
+  margin-top: 12px;
+  padding-left: 12px;
+}
+
+.answer-preview-label {
+  color: var(--muted);
+  font-size: 11px;
+  margin-bottom: 6px;
+}
 .assistant-answer.wiki-rendered > :first-child { margin-top: 0; }
 .assistant-answer.wiki-rendered > :last-child { margin-bottom: 0; }
 .answer-table { overflow-x: auto; }

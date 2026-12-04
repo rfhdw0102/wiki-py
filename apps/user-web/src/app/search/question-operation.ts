@@ -5,6 +5,8 @@ export type ConversationTurn = {
   question: string;
   loading: boolean;
   answer?: WikiQuestionResponse;
+  preview?: string;
+  previewUnavailable?: boolean;
   text?: string;
   citations?: string[];
   error?: string;
@@ -111,6 +113,9 @@ type QuestionOperationOptions = {
   runId?: string;
   lookup: (runId: string | undefined, signal: AbortSignal) => Promise<WikiQuestionRun | null>;
   submit?: () => Promise<WikiQuestionSubmission>;
+  openPreview?: (runId: string, signal: AbortSignal) => Promise<ReadableStream<Uint8Array>>;
+  onPreview?: (text: string | undefined) => void;
+  onPreviewUnavailable?: () => void;
   cancel: (runId: string) => Promise<WikiQuestionRun>;
   isCurrent: () => boolean;
   onRun: (run: WikiQuestionRun) => void;
@@ -123,6 +128,41 @@ type QuestionOperationOptions = {
   delay?: () => Promise<void>;
 };
 
+export async function* answerPreviews(stream: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const maxEvent = 128 * 1024;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        if (buffer) throw new Error("回答预览不完整。");
+        return;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      let end: number;
+      while ((end = buffer.indexOf("\n\n")) !== -1) {
+        const event = buffer.slice(0, end);
+        buffer = buffer.slice(end + 2);
+        if (event.startsWith(":")) continue;
+        if (event.length > maxEvent || !event.startsWith("data: ")) {
+          throw new Error("回答预览格式无效。");
+        }
+        const payload: unknown = JSON.parse(event.slice(6));
+        if (!payload || typeof payload !== "object" || !("text" in payload)
+            || typeof payload.text !== "string") {
+          throw new Error("回答预览格式无效。");
+        }
+        yield payload.text;
+      }
+      if (buffer.length > maxEvent) throw new Error("回答预览过大。");
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 export function createQuestionOperation(options: QuestionOperationOptions) {
   let runId = options.runId;
   let outcome: "completed" | "cancelled" | undefined;
@@ -130,8 +170,41 @@ export function createQuestionOperation(options: QuestionOperationOptions) {
   let cancelling = false;
   let pollBusy = true;
   let resumableObservations = 0;
+  let previewController: AbortController | undefined;
+  let previewFailed = false;
   const current = () => options.isCurrent() && !outcome;
+  const stopPreview = () => {
+    previewController?.abort();
+    previewController = undefined;
+  };
+  function startPreview(id: string) {
+    if (!options.openPreview || previewController || previewFailed) return;
+    const controller = new AbortController();
+    previewController = controller;
+    void (async () => {
+      try {
+        const stream = await options.openPreview!(id, controller.signal);
+        for await (const text of answerPreviews(stream)) {
+          if (!current() || controller.signal.aborted) {
+            controller.abort();
+            break;
+          }
+          options.onPreview?.(text);
+        }
+      } catch {
+        if (current() && !controller.signal.aborted) {
+          controller.abort();
+          previewFailed = true;
+          options.onPreview?.(undefined);
+          options.onPreviewUnavailable?.();
+        }
+      } finally {
+        if (previewController === controller) previewController = undefined;
+      }
+    })();
+  }
   const finish = () => {
+    stopPreview();
     pollBusy = false;
     options.onBusy(outcome ? false : cancelling);
   };
@@ -142,6 +215,11 @@ export function createQuestionOperation(options: QuestionOperationOptions) {
     else if (cancelledQuestion(run.status)) outcome = "cancelled";
     options.onRun(run);
     if (outcome) finish();
+    else if (run.status === "running" && run.stage === "answering" && !run.resumable) {
+      startPreview(run.id);
+    } else {
+      stopPreview();
+    }
   };
 
   async function poll() {
@@ -150,7 +228,10 @@ export function createQuestionOperation(options: QuestionOperationOptions) {
       try {
         // A hung lookup must not turn a bounded recovery into an unbounded wait.
         const run = await options.lookup(runId, AbortSignal.timeout(10000));
-        if (!current()) return;
+        if (!current()) {
+          stopPreview();
+          return;
+        }
         if (run) {
           applyRun(run);
           if (outcome) return;
@@ -178,10 +259,11 @@ export function createQuestionOperation(options: QuestionOperationOptions) {
     if (current()) {
       options.onError("状态检查已暂停，稍后可手动检查运行状态或恢复提交。");
       finish();
-    }
+    } else stopPreview();
   }
 
   return {
+    stopPreview,
     async start() {
       options.onBusy(true);
       // The synchronous POST and status lookup intentionally run independently.

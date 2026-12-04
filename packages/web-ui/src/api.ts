@@ -473,7 +473,10 @@ async function request<T>(
   if (response.status === 204) return undefined as T;
   if (responseType === "blob") return (await response.blob()) as T;
   if (responseType === "stream") {
-    if (!response.body) throw new ApiError("实时网页没有返回画面，请重新连接。", 502, null);
+    if (!response.body) throw new ApiError(
+      path.startsWith("/questions/") ? "没有收到回答预览数据。" : "实时网页没有返回画面，请重新连接。",
+      502, null
+    );
     return response.body as T;
   }
   return (await response.json()) as T;
@@ -653,6 +656,10 @@ export const api = {
     }),
   getQuestionRun: (id: string, signal?: AbortSignal) =>
     request<WikiQuestionRun>(`/questions/runs/${encodeURIComponent(id)}`, { signal }),
+  streamQuestionPreview: (id: string, signal: AbortSignal) =>
+    request<ReadableStream<Uint8Array>>(
+      `/questions/runs/${encodeURIComponent(id)}/answer-preview`, { signal }, true, "stream"
+    ),
   getQuestionRequest: (requestId: string, signal?: AbortSignal) =>
     request<WikiQuestionRun | null>(`/questions/requests/${encodeURIComponent(requestId)}`, { signal }),
   cancelQuestionRun: (id: string, signal?: AbortSignal) =>
