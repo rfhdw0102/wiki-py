@@ -1,3 +1,8 @@
+import fcntl
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -116,3 +121,69 @@ def test_new_concept_still_requires_two_sources(tmp_path: Path) -> None:
         )
     assert repo.head() == base
     assert repo.list_pages() == []
+
+
+def test_concurrent_publish_across_instances_serializes_cleanly(tmp_path: Path) -> None:
+    root = tmp_path / "knowledge"
+    base = WikiRepository(root).initialize()
+
+    def attempt(index: int) -> str:
+        instance = WikiRepository(root)
+        result = instance.publish(
+            {f"sources/doc-{index}.md": page(f"Doc {index}", f"doc-{index}")},
+            base_commit=base,
+            author_name="Tester",
+            author_email="tester@example.com",
+            message=f"Publish {index}",
+        )
+        return result.commit
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(attempt, 1), pool.submit(attempt, 2)]
+        outcomes: list[str | Exception] = []
+        for future in futures:
+            try:
+                outcomes.append(future.result())
+            except Exception as exc:
+                outcomes.append(exc)
+
+    commits = [item for item in outcomes if isinstance(item, str)]
+    stale_errors = [item for item in outcomes if isinstance(item, StaleWikiRevisionError)]
+    assert len(commits) == 1
+    assert len(stale_errors) == 1
+
+
+def test_write_lock_blocks_across_processes(tmp_path: Path) -> None:
+    root = tmp_path / "knowledge"
+    base = WikiRepository(root).initialize()
+    lock_file = root / ".git" / "wiki-write.lock"
+    ready_file = tmp_path / "ready"
+    script = (
+        "import fcntl, pathlib, time\n"
+        f"with open({str(lock_file)!r}, 'a+') as f:\n"
+        "    fcntl.flock(f.fileno(), fcntl.LOCK_EX)\n"
+        f"    pathlib.Path({str(ready_file)!r}).write_text('locked')\n"
+        "    time.sleep(0.35)\n"
+        "    fcntl.flock(f.fileno(), fcntl.LOCK_UN)\n"
+    )
+    proc = subprocess.Popen([sys.executable, "-c", script])
+    try:
+        deadline = time.monotonic() + 5.0
+        while not ready_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready_file.exists()
+        started = time.monotonic()
+        result = WikiRepository(root).publish(
+            {"sources/after-lock.md": page("After Lock", "after-lock")},
+            base_commit=base,
+            author_name="Tester",
+            author_email="tester@example.com",
+            message="Publish after external lock",
+        )
+        elapsed = time.monotonic() - started
+        assert elapsed >= 0.25
+        assert result.commit == WikiRepository(root).head()
+    finally:
+        proc.wait(timeout=5)
+        assert fcntl.LOCK_EX is not None
+

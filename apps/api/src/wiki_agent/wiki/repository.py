@@ -1,8 +1,10 @@
+import fcntl
 import os
 import subprocess
 import tempfile
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,31 +41,60 @@ class PublishResult:
     changed_paths: tuple[str, ...]
 
 
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _thread_lock_for(root: Path) -> threading.Lock:
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(root)
+        if lock is None:
+            lock = threading.Lock()
+            _PATH_LOCKS[root] = lock
+        return lock
+
+
 class WikiRepository:
     def __init__(self, knowledge_root: Path) -> None:
         self.root = knowledge_root.resolve()
         self.wiki_root = self.root / "wiki"
-        self._write_lock = threading.Lock()
+
+    @contextmanager
+    def _acquire_write_lock(self) -> Iterator[None]:
+        self.root.mkdir(parents=True, exist_ok=True)
+        git_dir = self.root / ".git"
+        lock_path = (
+            git_dir / "wiki-write.lock"
+            if git_dir.is_dir()
+            else self.root / ".wiki-write.lock"
+        )
+        with _thread_lock_for(self.root), lock_path.open("a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     def initialize(self) -> str:
-        self.root.mkdir(parents=True, exist_ok=True)
-        legacy_root = self.root / "wikis"
-        for directory in ("sources", "entities", "concepts", "pending", "assets"):
-            (self.wiki_root / directory).mkdir(parents=True, exist_ok=True)
-        (self.root / "schema" / "page-types").mkdir(parents=True, exist_ok=True)
-        (self.root / "schema" / "glossary").mkdir(parents=True, exist_ok=True)
-        schema_path = self.root / "schema" / "AGENTS.md"
-        if not schema_path.exists():
-            schema_path.write_text(DEFAULT_SCHEMA, encoding="utf-8")
-        if not (self.root / ".git").exists():
-            if legacy_root.is_dir():
-                self._ensure_legacy_repositories_ignored(self.root / ".gitignore")
-            self._run("init", "-b", "main")
-            self._run("config", "user.name", "Wiki Agent")
-            self._run("config", "user.email", "wiki-agent@localhost")
-            self._run("add", ".")
-            self._run("commit", "--allow-empty", "-m", "Initialize Wiki knowledge repository")
-        return self.head()
+        with self._acquire_write_lock():
+            self.root.mkdir(parents=True, exist_ok=True)
+            legacy_root = self.root / "wikis"
+            for directory in ("sources", "entities", "concepts", "pending", "assets"):
+                (self.wiki_root / directory).mkdir(parents=True, exist_ok=True)
+            (self.root / "schema" / "page-types").mkdir(parents=True, exist_ok=True)
+            (self.root / "schema" / "glossary").mkdir(parents=True, exist_ok=True)
+            schema_path = self.root / "schema" / "AGENTS.md"
+            if not schema_path.exists():
+                schema_path.write_text(DEFAULT_SCHEMA, encoding="utf-8")
+            if not (self.root / ".git").exists():
+                if legacy_root.is_dir():
+                    self._ensure_legacy_repositories_ignored(self.root / ".gitignore")
+                self._run("init", "-b", "main")
+                self._run("config", "user.name", "Wiki Agent")
+                self._run("config", "user.email", "wiki-agent@localhost")
+                self._run("add", ".")
+                self._run("commit", "--allow-empty", "-m", "Initialize Wiki knowledge repository")
+            return self.head()
 
     def migrate_legacy_pages(self, legacy_root: Path) -> PublishResult | None:
         legacy_root = legacy_root.resolve()
@@ -167,7 +198,7 @@ class WikiRepository:
             raise WikiRepositoryError("knowledge schema cannot be empty")
         if len(content) > 200_000:
             raise WikiRepositoryError("knowledge schema exceeds 200000 characters")
-        with self._write_lock:
+        with self._acquire_write_lock():
             current = self.head()
             if current != base_commit:
                 raise StaleWikiRevisionError(
@@ -209,7 +240,7 @@ class WikiRepository:
         if not files:
             raise WikiRepositoryError("publish requires at least one file change")
         normalized = {str(validate_wiki_path(path)): content for path, content in files.items()}
-        with self._write_lock:
+        with self._acquire_write_lock():
             current = self.head()
             if current != base_commit:
                 raise StaleWikiRevisionError(
