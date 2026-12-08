@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from difflib import SequenceMatcher
 from typing import Any, cast
 
+import httpx
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.postgres import PostgresSaver
 from sqlalchemy import delete, or_, select
@@ -25,6 +26,7 @@ from wiki_agent.models import (
     User,
 )
 from wiki_agent.publishing import ChangeRisk, PublicationPolicy, evaluate_change_risk
+from wiki_agent.realtime import agent_run_channel, publish_channel_message
 from wiki_agent.sources.article import WebContentError, public_article_url
 from wiki_agent.sources.browser import BrowserClient
 from wiki_agent.sources.crawler import CrawlError, CrawlPolicy, CrawlRequest, crawl_site
@@ -43,20 +45,50 @@ from wiki_agent.workflows import (
     build_compilation_graph,
 )
 
+TRANSIENT_TASK_ERRORS = (httpx.TransportError, TimeoutError)
+EMBEDDING_BATCH_SIZE = 32
 
-@celery_app.task(name="wiki_agent.compile_source", bind=True)  # type: ignore[untyped-decorator]
+
+@celery_app.task(  # type: ignore[untyped-decorator]
+    name="wiki_agent.compile_source",
+    bind=True,
+    soft_time_limit=900,
+    time_limit=960,
+    autoretry_for=TRANSIENT_TASK_ERRORS,
+    retry_backoff=True,
+    retry_jitter=True,
+    max_retries=2,
+)
 def compile_source(self: object, run_id: str) -> dict[str, str]:
     with SessionLocal() as db:
         return _compile_source(db, run_id)
 
 
-@celery_app.task(name="wiki_agent.crawl_site", bind=True)  # type: ignore[untyped-decorator]
+@celery_app.task(  # type: ignore[untyped-decorator]
+    name="wiki_agent.crawl_site",
+    bind=True,
+    soft_time_limit=600,
+    time_limit=660,
+    autoretry_for=TRANSIENT_TASK_ERRORS,
+    retry_backoff=True,
+    retry_jitter=True,
+    max_retries=2,
+)
 def crawl_site_task(self: object, run_id: str) -> dict[str, object]:
     with SessionLocal() as db:
         return _crawl_site(db, run_id)
 
 
-@celery_app.task(name="wiki_agent.parse_source", bind=True)  # type: ignore[untyped-decorator]
+@celery_app.task(  # type: ignore[untyped-decorator]
+    name="wiki_agent.parse_source",
+    bind=True,
+    soft_time_limit=300,
+    time_limit=360,
+    autoretry_for=TRANSIENT_TASK_ERRORS,
+    retry_backoff=True,
+    retry_jitter=True,
+    max_retries=2,
+)
 def parse_source_revision_task(self: object, run_id: str) -> dict[str, object]:
     with SessionLocal() as db:
         return _parse_source_run(db, run_id)
@@ -65,6 +97,12 @@ def parse_source_revision_task(self: object, run_id: str) -> dict[str, object]:
 @celery_app.task(  # type: ignore[untyped-decorator]
     name="wiki_agent.backfill_source_embeddings",
     bind=True,
+    soft_time_limit=900,
+    time_limit=960,
+    autoretry_for=TRANSIENT_TASK_ERRORS,
+    retry_backoff=True,
+    retry_jitter=True,
+    max_retries=3,
 )
 def backfill_source_embeddings_task(self: object, run_id: str) -> dict[str, object]:
     with SessionLocal() as db:
@@ -74,6 +112,12 @@ def backfill_source_embeddings_task(self: object, run_id: str) -> dict[str, obje
 @celery_app.task(  # type: ignore[untyped-decorator]
     name="wiki_agent.prepare_compilation_source",
     bind=True,
+    soft_time_limit=300,
+    time_limit=360,
+    autoretry_for=TRANSIENT_TASK_ERRORS,
+    retry_backoff=True,
+    retry_jitter=True,
+    max_retries=2,
 )
 def prepare_compilation_source_task(self: object, run_id: str) -> dict[str, object]:
     with SessionLocal() as db:
@@ -734,11 +778,18 @@ def _parse_revision(
     embedding_profile_id = factory.assigned_profile_id("embedding")
     embeddings = factory.embeddings(embedding_profile_id) if embedding_profile_id else None
     db.commit()
-    section_vectors = (
-        embeddings.embed_documents([section.text for section in parsed.sections])
-        if embeddings is not None
-        else [None] * len(parsed.sections)
-    )
+    section_vectors: list[list[float] | None]
+    if embeddings is not None:
+        section_vectors = []
+        texts = [section.text for section in parsed.sections]
+        for start in range(0, len(texts), EMBEDDING_BATCH_SIZE):
+            batch = texts[start : start + EMBEDDING_BATCH_SIZE]
+            batch_vectors = embeddings.embed_documents(batch)
+            if len(batch_vectors) != len(batch):
+                raise ValueError("embedding service returned an unexpected number of vectors")
+            section_vectors.extend(batch_vectors)
+    else:
+        section_vectors = [None] * len(parsed.sections)
     if len(section_vectors) != len(parsed.sections):
         raise ValueError("embedding service returned an unexpected number of vectors")
     db.execute(delete(SourceSpan).where(SourceSpan.source_revision_id == revision.id))
@@ -790,3 +841,8 @@ def _fail_run(db: Session, run_id: str, error: Exception) -> None:
         )
     )
     db.commit()
+    publish_channel_message(
+        get_settings().redis_url,
+        agent_run_channel(failed_run.id),
+        {"kind": "run.failed"},
+    )

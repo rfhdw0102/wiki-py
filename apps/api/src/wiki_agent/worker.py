@@ -11,6 +11,10 @@ celery_app.conf.update(
     accept_content=["json"],
     task_track_started=True,
     task_acks_late=True,
+    task_reject_on_worker_lost=True,
+    broker_connection_retry_on_startup=True,
+    task_soft_time_limit=900,
+    task_time_limit=960,
     task_default_queue="default",
     task_routes={
         "wiki_agent.parse_source": {"queue": "parser"},
