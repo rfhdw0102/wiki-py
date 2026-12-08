@@ -150,3 +150,99 @@ def test_index_rebuild_releases_model_configuration_transaction(
         monkeypatch.setattr(wiki_api, "WikiIndexer", FakeIndexer)
         monkeypatch.setattr(wiki_api, "_wiki_index_status", lambda *a: {})
         wiki_api.rebuild_current_wiki_index(user, wiki, db, None)
+
+
+def test_wiki_indexer_reuses_unchanged_embeddings_and_batches_new_pages(
+    tmp_path,
+) -> None:
+    from datetime import UTC, datetime
+
+    from langchain_core.embeddings import Embeddings
+    from wiki_agent.wiki.indexer import WikiIndexer
+    from wiki_agent.wiki.repository import WikiRepository
+    from wiki_agent.wiki.schema import Citation, PageKind, PageMetadata, WikiPage
+
+    class RecordingEmbeddings(Embeddings):
+        def __init__(self) -> None:
+            self.batches: list[list[str]] = []
+
+        def embed_documents(self, texts: list[str]) -> list[list[float]]:
+            self.batches.append(list(texts))
+            return [[float(len(text)), 1.0] for text in texts]
+
+        def embed_query(self, text: str) -> list[float]:
+            return [float(len(text)), 1.0]
+
+    def make_source_page(title: str, page_id: str, body: str) -> str:
+        now = datetime.now(UTC)
+        return WikiPage(
+            metadata=PageMetadata(
+                id=page_id,
+                type=PageKind.SOURCE,
+                title=title,
+                created=now,
+                updated=now,
+                citations={"origin": Citation(source_revision_id="rev-1", span_id="all")},
+            ),
+            body=body,
+        ).to_markdown()
+
+    repo = WikiRepository(tmp_path / "knowledge")
+    base = repo.initialize()
+    first_commit = repo.publish(
+        {
+            "sources/page-a.md": make_source_page("A", "page-a", "Body A[^origin]"),
+            "sources/page-b.md": make_source_page("B", "page-b", "Body B[^origin]"),
+            "sources/page-c.md": make_source_page("C", "page-c", "Body C[^origin]"),
+        },
+        base_commit=base,
+        author_name="Owner",
+        author_email="owner@example.com",
+        message="Initial pages",
+    ).commit
+
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    embedder = RecordingEmbeddings()
+    with Session(engine) as db:
+        user = User(
+            email="owner@qq.com",
+            display_name="Owner",
+            password_hash="unused",
+            role=UserRole.USER,
+        )
+        db.add(user)
+        db.flush()
+        wiki = PersonalWiki(owner_id=user.id, name="Knowledge")
+        db.add(wiki)
+        db.commit()
+
+        indexer = WikiIndexer(repo, wiki.id)
+        indexer.rebuild(db, embedder, embedding_profile_id="prof-1", embedding_batch_size=2)
+        assert [len(batch) for batch in embedder.batches] == [2, 1]
+
+        embedder.batches.clear()
+        repo.publish(
+            {
+                "sources/page-b.md": make_source_page(
+                    "B", "page-b", "Updated Body B[^origin]"
+                ),
+                "sources/page-d.md": make_source_page("D", "page-d", "Body D[^origin]"),
+            },
+            base_commit=first_commit,
+            author_name="Owner",
+            author_email="owner@example.com",
+            message="Update B and add D",
+        )
+        indexer.rebuild(db, embedder, embedding_profile_id="prof-1", embedding_batch_size=2)
+        # Only updated/new pages B and D should be re-embedded; A and C are reused.
+        assert len(embedder.batches) == 1
+        assert len(embedder.batches[0]) == 2
+        assert any("Updated Body B" in text for text in embedder.batches[0])
+        assert any("Body D" in text for text in embedder.batches[0])
+
+        # Changing the embedding profile forces all 4 pages to be re-embedded in batches of 2.
+        embedder.batches.clear()
+        indexer.rebuild(db, embedder, embedding_profile_id="prof-2", embedding_batch_size=2)
+        assert [len(batch) for batch in embedder.batches] == [2, 2]
+

@@ -13,11 +13,59 @@ from wiki_agent.models import (
 )
 from wiki_agent.wiki import WikiRepository
 
+DEFAULT_EMBEDDING_BATCH_SIZE = 32
+
 
 class WikiIndexer:
     def __init__(self, repository: WikiRepository, wiki_id: str) -> None:
         self.repository = repository
         self.wiki_id = wiki_id
+
+    def _compute_vectors(
+        self,
+        pages: dict[str, object],
+        *,
+        bodies: dict[str, str],
+        embeddings: Embeddings | None,
+        embedding_profile_id: str | None,
+        previous_profile_id: str | None,
+        previous_documents: dict[str, WikiDocument],
+        reuse_embeddings: bool,
+        batch_size: int,
+    ) -> list[list[float] | None]:
+        if batch_size < 1:
+            raise ValueError("embedding_batch_size must be at least 1")
+        if embeddings is None:
+            return [
+                list(previous_documents[path].embedding)
+                if reuse_embeddings
+                and path in previous_documents
+                and previous_documents[path].content == bodies[path]
+                and previous_documents[path].embedding is not None
+                else None
+                for path in pages
+            ]
+        can_reuse = previous_profile_id is not None and previous_profile_id == embedding_profile_id
+        vectors_by_path: dict[str, list[float]] = {}
+        pending_paths: list[str] = []
+        for path in pages:
+            previous = previous_documents.get(path) if can_reuse else None
+            if (
+                previous is not None
+                and previous.content == bodies[path]
+                and previous.embedding is not None
+            ):
+                vectors_by_path[path] = list(previous.embedding)
+            else:
+                pending_paths.append(path)
+        for start in range(0, len(pending_paths), batch_size):
+            batch_paths = pending_paths[start : start + batch_size]
+            batch_vectors = embeddings.embed_documents([bodies[path] for path in batch_paths])
+            if len(batch_vectors) != len(batch_paths):
+                raise ValueError("embedding service returned an unexpected number of vectors")
+            for path, vector in zip(batch_paths, batch_vectors, strict=True):
+                vectors_by_path[path] = list(vector)
+        return [vectors_by_path[path] for path in pages]
 
     def rebuild(
         self,
@@ -27,6 +75,7 @@ class WikiIndexer:
         embedding_profile_id: str | None = None,
         reuse_embeddings: bool = False,
         commit_transaction: bool = True,
+        embedding_batch_size: int = DEFAULT_EMBEDDING_BATCH_SIZE,
     ) -> str:
         if reuse_embeddings and (embeddings is not None or embedding_profile_id is not None):
             raise ValueError("reuse_embeddings cannot be combined with an embedding service")
@@ -37,29 +86,37 @@ class WikiIndexer:
         commit = self.repository.head()
         paths = self.repository.list_pages()
         pages = {path: self.repository.read_page(path, commit) for path in paths}
+        previous_state = db.get(WikiIndexState, (self.wiki_id, "published"))
+        previous_profile_id = (
+            previous_state.embedding_profile_id if previous_state is not None else None
+        )
+        should_load_previous = reuse_embeddings or (
+            embeddings is not None
+            and previous_profile_id is not None
+            and previous_profile_id == embedding_profile_id
+        )
         previous_documents = (
-            {document.path: document for document in db.scalars(
-                select(WikiDocument).where(WikiDocument.wiki_id == self.wiki_id)
-            )}
-            if reuse_embeddings else {}
+            {
+                document.path: document
+                for document in db.scalars(
+                    select(WikiDocument).where(WikiDocument.wiki_id == self.wiki_id)
+                )
+            }
+            if should_load_previous
+            else {}
         )
         if reuse_embeddings:
-            previous_state = db.get(WikiIndexState, (self.wiki_id, "published"))
-            embedding_profile_id = (
-                previous_state.embedding_profile_id if previous_state is not None else None
-            )
-        vectors = (
-            embeddings.embed_documents([page.body for page in pages.values()])
-            if embeddings is not None and pages
-            else [
-                previous_documents[path].embedding
-                if path in previous_documents and previous_documents[path].content == page.body
-                else None
-                for path, page in pages.items()
-            ]
+            embedding_profile_id = previous_profile_id
+        vectors = self._compute_vectors(
+            pages,
+            bodies={path: page.body for path, page in pages.items()},
+            embeddings=embeddings,
+            embedding_profile_id=embedding_profile_id,
+            previous_profile_id=previous_profile_id,
+            previous_documents=previous_documents,
+            reuse_embeddings=reuse_embeddings,
+            batch_size=embedding_batch_size,
         )
-        if len(vectors) != len(pages):
-            raise ValueError("embedding service returned an unexpected number of vectors")
 
         db.execute(delete(WikiCitation).where(WikiCitation.wiki_id == self.wiki_id))
         db.execute(delete(KnowledgeEdge).where(KnowledgeEdge.wiki_id == self.wiki_id))
