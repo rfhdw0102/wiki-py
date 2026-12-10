@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Annotated
 
 import httpx
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import String, column, delete, inspect, select, table
@@ -112,12 +112,20 @@ def _ingest_view(
 
 
 @router.get("", response_model=list[SourceView])
-def list_sources(user: CurrentUser, wiki: CurrentWiki, db: DbSession) -> list[Source]:
+def list_sources(
+    user: CurrentUser,
+    wiki: CurrentWiki,
+    db: DbSession,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+) -> list[Source]:
     return list(
         db.scalars(
             select(Source)
             .where(Source.wiki_id == wiki.id)
             .order_by(Source.created_at.desc())
+            .offset(offset)
+            .limit(limit)
         )
     )
 

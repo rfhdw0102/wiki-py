@@ -5,9 +5,9 @@ from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from time import monotonic
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select, update
@@ -37,6 +37,11 @@ from wiki_agent.qa.agent import (
 )
 from wiki_agent.qa.memory import prepare_history
 from wiki_agent.qa.tools import KnowledgeTools
+from wiki_agent.realtime import (
+    answer_preview_channel,
+    publish_channel_message,
+    subscribe_channel,
+)
 from wiki_agent.search.fusion import FusedHit
 
 router = APIRouter(prefix="/questions", tags=["questions"])
@@ -388,6 +393,11 @@ def _execute_run(
         _check_lease(db, run, token)
         run.checkpoint_json = {**run.checkpoint_json, ANSWER_PREVIEW_KEY: text}
         db.commit()
+        publish_channel_message(
+            get_settings().redis_url,
+            answer_preview_channel(run_id, token),
+            {"text": text},
+        )
 
     try:
         options = WikiQuestionRequest.model_validate({"query": run.question, **run.options_json})
@@ -570,11 +580,15 @@ def list_conversations(
     user: CurrentUser,
     wiki: CurrentWiki,
     db: DbSession,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
 ) -> list[dict[str, object]]:
     items = db.scalars(
         select(Conversation)
         .where(Conversation.user_id == user.id, Conversation.wiki_id == wiki.id)
         .order_by(Conversation.updated_at.desc())
+        .offset(offset)
+        .limit(limit)
     )
     return [
         {
@@ -706,22 +720,61 @@ def stream_answer_preview(
         text = row[0].get(ANSWER_PREVIEW_KEY)
         return True, text if isinstance(text, str) else ""
 
+    redis_url = get_settings().redis_url
+
     async def events() -> AsyncIterator[str]:
         previous = ""
         yield ": connected\n\n"
         until = monotonic() + 30
         heartbeat = monotonic() + 10
-        while monotonic() < until:
+        channel = answer_preview_channel(run_id, lease)
+        async with subscribe_channel(redis_url, channel) as pubsub:
             active, text = await run_in_threadpool(read_preview)
             if not active:
                 return
-            if text and text != previous:
+            if text:
                 yield f"data: {json.dumps({'text': text}, ensure_ascii=False)}\n\n"
                 previous = text
-            elif monotonic() >= heartbeat:
-                yield ": keepalive\n\n"
-                heartbeat = monotonic() + 10
-            await asyncio.sleep(0.35)
+            while monotonic() < until:
+                if pubsub is not None:
+                    message = None
+                    try:
+                        message = await pubsub.get_message(
+                            ignore_subscribe_messages=True,
+                            timeout=1.0,
+                        )
+                    except Exception:
+                        pubsub = None
+                    if message and isinstance(message.get("data"), str):
+                        try:
+                            payload = json.loads(message["data"])
+                        except json.JSONDecodeError:
+                            payload = {}
+                        incoming = payload.get("text") if isinstance(payload, dict) else None
+                        if isinstance(incoming, str) and incoming and incoming != previous:
+                            yield f"data: {json.dumps({'text': incoming}, ensure_ascii=False)}\n\n"
+                            previous = incoming
+                            continue
+                    active, text = await run_in_threadpool(read_preview)
+                    if not active:
+                        return
+                    if text and text != previous:
+                        yield f"data: {json.dumps({'text': text}, ensure_ascii=False)}\n\n"
+                        previous = text
+                    elif monotonic() >= heartbeat:
+                        yield ": keepalive\n\n"
+                        heartbeat = monotonic() + 10
+                else:
+                    await asyncio.sleep(0.35)
+                    active, text = await run_in_threadpool(read_preview)
+                    if not active:
+                        return
+                    if text and text != previous:
+                        yield f"data: {json.dumps({'text': text}, ensure_ascii=False)}\n\n"
+                        previous = text
+                    elif monotonic() >= heartbeat:
+                        yield ": keepalive\n\n"
+                        heartbeat = monotonic() + 10
 
     return StreamingResponse(
         events(),

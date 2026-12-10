@@ -9,6 +9,7 @@ from sqlalchemy import (
     DateTime,
     Enum,
     ForeignKey,
+    Index,
     String,
     Text,
     UniqueConstraint,
@@ -128,6 +129,7 @@ class PersonalWiki(Base, TimestampMixin):
 
 class Source(Base, TimestampMixin):
     __tablename__ = "sources"
+    __table_args__ = (Index("ix_sources_wiki_created", "wiki_id", "created_at"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     wiki_id: Mapped[str] = mapped_column(ForeignKey("wikis.id", ondelete="CASCADE"), index=True)
@@ -174,6 +176,7 @@ class SourceSpan(Base):
 
 class Draft(Base, TimestampMixin):
     __tablename__ = "drafts"
+    __table_args__ = (Index("ix_drafts_wiki_status_created", "wiki_id", "status", "created_at"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     wiki_id: Mapped[str] = mapped_column(ForeignKey("wikis.id", ondelete="CASCADE"), index=True)
@@ -188,6 +191,9 @@ class Draft(Base, TimestampMixin):
 
 class AgentRun(Base, TimestampMixin):
     __tablename__ = "agent_runs"
+    __table_args__ = (
+        Index("ix_agent_runs_wiki_user_created", "wiki_id", "created_by_id", "created_at"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     wiki_id: Mapped[str] = mapped_column(ForeignKey("wikis.id", ondelete="CASCADE"), index=True)
@@ -274,6 +280,7 @@ class QuestionRun(Base, TimestampMixin):
     __table_args__ = (
         UniqueConstraint("conversation_id", "request_id"),
         UniqueConstraint("user_id", "wiki_id", "request_id"),
+        Index("ix_question_runs_wiki_user_created", "wiki_id", "user_id", "created_at"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
@@ -301,6 +308,7 @@ class QuestionRun(Base, TimestampMixin):
 
 class AuditLog(Base):
     __tablename__ = "audit_logs"
+    __table_args__ = (Index("ix_audit_logs_actor_created", "actor_id", "created_at"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     actor_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)

@@ -3,9 +3,10 @@ import json
 from collections.abc import AsyncIterator
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sse_starlette.sse import EventSourceResponse
+from starlette.concurrency import run_in_threadpool
 
 from wiki_agent.api.dependencies import CurrentUser, CurrentWiki, DbSession, require_feature
 from wiki_agent.api.schemas import AgentRunView, CompileSourceRequest, ParseSourceRequest
@@ -24,6 +25,7 @@ from wiki_agent.models import (
     Source,
     SourceRevision,
 )
+from wiki_agent.realtime import agent_run_channel, subscribe_channel
 from wiki_agent.sources.crawler import CrawlRequest
 from wiki_agent.tasks import (
     backfill_source_embeddings_task,
@@ -179,12 +181,20 @@ def queue_source_embedding_backfill(
 
 
 @router.get("/runs", response_model=list[AgentRunView])
-def list_runs(user: CurrentUser, wiki: CurrentWiki, db: DbSession) -> list[AgentRun]:
+def list_runs(
+    user: CurrentUser,
+    wiki: CurrentWiki,
+    db: DbSession,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+) -> list[AgentRun]:
     return list(
         db.scalars(
             select(AgentRun)
             .where(AgentRun.created_by_id == user.id, AgentRun.wiki_id == wiki.id)
             .order_by(AgentRun.created_at.desc())
+            .offset(offset)
+            .limit(limit)
         )
     )
 
@@ -226,30 +236,46 @@ async def stream_run_events(
         cursor = int(last_event_id or 0)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="Last-Event-ID must be an integer") from exc
+    db.rollback()
+    redis_url = get_settings().redis_url
+
+    def read_events(after_id: int) -> tuple[list[tuple[int, str, dict[str, object]]], str | None]:
+        with SessionLocal() as event_db:
+            rows = list(
+                event_db.scalars(
+                    select(AgentEvent)
+                    .where(AgentEvent.run_id == run_id, AgentEvent.id > after_id)
+                    .order_by(AgentEvent.id)
+                )
+            )
+            current_run = event_db.get(AgentRun, run_id)
+            return (
+                [(event.id, event.kind, event.payload) for event in rows],
+                current_run.status if current_run is not None else None,
+            )
 
     async def event_stream() -> AsyncIterator[dict[str, str]]:
         nonlocal cursor
-        while not await request.is_disconnected():
-            with SessionLocal() as event_db:
-                events = list(
-                    event_db.scalars(
-                        select(AgentEvent)
-                        .where(AgentEvent.run_id == run_id, AgentEvent.id > cursor)
-                        .order_by(AgentEvent.id)
-                    )
-                )
-                current_run = event_db.get(AgentRun, run_id)
-            for event in events:
-                cursor = event.id
-                yield {
-                    "id": str(event.id),
-                    "event": event.kind,
-                    "data": json.dumps(event.payload, ensure_ascii=False),
-                }
-            if current_run is None or (
-                current_run.status in {"failed", "completed", "awaiting_review"} and not events
-            ):
-                break
-            await asyncio.sleep(1)
+        async with subscribe_channel(redis_url, agent_run_channel(run_id)) as pubsub:
+            while not await request.is_disconnected():
+                events, status_value = await run_in_threadpool(read_events, cursor)
+                for event_id, kind, payload in events:
+                    cursor = event_id
+                    yield {
+                        "id": str(event_id),
+                        "event": kind,
+                        "data": json.dumps(payload, ensure_ascii=False),
+                    }
+                if status_value is None or (
+                    status_value in {"failed", "completed", "awaiting_review"} and not events
+                ):
+                    break
+                if pubsub is not None:
+                    try:
+                        await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
+                    except Exception:
+                        await asyncio.sleep(1)
+                else:
+                    await asyncio.sleep(1)
 
     return EventSourceResponse(event_stream())

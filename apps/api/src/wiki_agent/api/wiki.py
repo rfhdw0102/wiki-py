@@ -1,9 +1,10 @@
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Annotated
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from openai import OpenAIError
 from sqlalchemy import func, select
 
@@ -613,12 +614,20 @@ def create_draft(
 
 
 @router.get("/drafts", response_model=list[DraftView])
-def list_my_drafts(user: CurrentUser, wiki: CurrentWiki, db: DbSession) -> list[Draft]:
+def list_my_drafts(
+    user: CurrentUser,
+    wiki: CurrentWiki,
+    db: DbSession,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+) -> list[Draft]:
     return list(
         db.scalars(
             select(Draft)
             .where(Draft.created_by_id == user.id, Draft.wiki_id == wiki.id)
             .order_by(Draft.created_at.desc())
+            .offset(offset)
+            .limit(limit)
         )
     )
 
