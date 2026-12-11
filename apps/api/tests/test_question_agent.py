@@ -289,3 +289,35 @@ def test_resume_does_not_reset_the_model_step_budget() -> None:
             checkpoint=checkpoint,
         )
     assert model.turn == 0
+
+
+def test_resolve_does_not_clarify_standalone_acronyms_without_history() -> None:
+    class OverEagerClarifier(ToolCallingModel):
+        def with_structured_output(
+            self, schema: type, *, method: str
+        ) -> StructuredResponse:
+            class ClarifyResponse(StructuredResponse):
+                def invoke(self, messages: object) -> object:
+                    return {
+                        "standalone_question": "m g t",
+                        "needs_clarification": True,
+                        "clarification_question": "What does m g t refer to?",
+                    }
+
+            return ClarifyResponse(schema)
+
+    agent = KnowledgeQuestionAgent(OverEagerClarifier(), FakeTools())
+    plan = agent.resolve("m g t", [])
+    assert plan.needs_clarification is False
+    assert plan.clarification_question is None
+    assert plan.standalone_question == "m g t"
+
+
+def test_sqlite_query_terms_handles_spaced_acronyms_and_tokens() -> None:
+    from wiki_agent.search.repository import _sqlite_query_terms
+
+    assert "mgt" in _sqlite_query_terms("m g t")
+    terms = _sqlite_query_terms("mgt-rbf 需求文档")
+    assert "mgt" in terms
+    assert "rbf" in terms
+    assert "需求文档" in terms

@@ -1,10 +1,49 @@
 import json
+import re
 from collections.abc import Sequence
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from wiki_agent.search.fusion import FusedHit, RankedHit, reciprocal_rank_fusion
+
+_SQLITE_TOKEN_RE = re.compile(r"[A-Za-z0-9_\u4e00-\u9fff]+")
+
+
+def _sqlite_query_terms(query: str) -> list[str]:
+    stripped = query.strip()
+    if not stripped:
+        return []
+    terms: list[str] = [stripped]
+    parts = [part for part in stripped.split() if part]
+    if len(parts) >= 2 and all(
+        len(part) == 1 and part.isascii() and part.isalnum() for part in parts
+    ):
+        compact = "".join(parts)
+        if compact not in terms:
+            terms.append(compact)
+    for token in _SQLITE_TOKEN_RE.findall(stripped):
+        if len(token) >= 2 and token not in terms:
+            terms.append(token)
+    return terms[:8]
+
+
+def _sqlite_like_clause(
+    columns: tuple[str, ...],
+    terms: Sequence[str],
+) -> tuple[str, str, dict[str, object]]:
+    match_clauses: list[str] = []
+    score_parts: list[str] = []
+    params: dict[str, object] = {}
+    for index, term in enumerate(terms):
+        param_name = f"pattern_{index}"
+        params[param_name] = f"%{term}%"
+        column_match = " OR ".join(
+            f"lower(COALESCE({column}, '')) LIKE lower(:{param_name})" for column in columns
+        )
+        match_clauses.append(f"({column_match})")
+        score_parts.append(f"CASE WHEN ({column_match}) THEN 1.0 ELSE 0.0 END")
+    return " OR ".join(match_clauses), " + ".join(score_parts), params
 
 
 class WikiSearchRepository:
@@ -24,25 +63,33 @@ class WikiSearchRepository:
                 LIMIT :limit
                 """
             )
+            parameters: dict[str, object] = {
+                "wiki_id": self.wiki_id,
+                "query": query,
+                "limit": limit,
+            }
         else:
+            terms = _sqlite_query_terms(query)
+            if not terms:
+                return []
+            where_clause, score_expr, term_params = _sqlite_like_clause(
+                ("title", "content"), terms
+            )
             statement = text(
-                """
-                SELECT path, content, metadata_json, 1.0 AS score
+                f"""
+                SELECT path, content, metadata_json, ({score_expr}) AS score
                 FROM wiki_documents
                 WHERE wiki_id = :wiki_id
-                  AND (lower(title) LIKE lower(:pattern)
-                   OR lower(content) LIKE lower(:pattern))
-                ORDER BY title
+                  AND ({where_clause})
+                ORDER BY score DESC, title
                 LIMIT :limit
                 """
             )
-        parameters: dict[str, object] = {
-            "wiki_id": self.wiki_id,
-            "query": query,
-            "limit": limit,
-        }
-        if self.db.bind is None or self.db.bind.dialect.name != "postgresql":
-            parameters["pattern"] = f"%{query}%"
+            parameters = {
+                "wiki_id": self.wiki_id,
+                "limit": limit,
+                **term_params,
+            }
         rows = self.db.execute(statement, parameters).mappings()
         return [
             RankedHit(
@@ -167,24 +214,29 @@ class RawSearchRepository:
             )
             parameters: dict[str, object] = {"query": query, "limit": limit}
         else:
+            terms = _sqlite_query_terms(query)
+            if not terms:
+                return []
+            where_clause, score_expr, term_params = _sqlite_like_clause(
+                ("span.heading", "span.content"), terms
+            )
             statement = text(
-                """
+                f"""
                 SELECT span.id, span.source_revision_id, span.heading,
-                       span.content, span.locator, 1.0 AS score
+                       span.content, span.locator, ({score_expr}) AS score
                 FROM source_spans AS span
                 JOIN source_revisions AS revision ON revision.id = span.source_revision_id
                 JOIN sources AS source ON source.id = revision.source_id
                 WHERE source.wiki_id = :wiki_id
-                  AND (lower(COALESCE(span.heading, '')) LIKE lower(:pattern)
-                   OR lower(span.content) LIKE lower(:pattern))
-                ORDER BY span.id
+                  AND ({where_clause})
+                ORDER BY score DESC, span.id
                 LIMIT :limit
                 """
             )
             parameters = {
                 "wiki_id": self.wiki_id,
-                "pattern": f"%{query}%",
                 "limit": limit,
+                **term_params,
             }
         if self.db.bind is not None and self.db.bind.dialect.name == "postgresql":
             parameters["wiki_id"] = self.wiki_id
