@@ -4,7 +4,6 @@ import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 from wiki_agent import tasks
-from wiki_agent.api.logs import list_logs
 from wiki_agent.config import Settings
 from wiki_agent.db import Base
 from wiki_agent.models import AgentRun, AuditLog, PersonalWiki, Source, SourceRevision, User
@@ -65,11 +64,6 @@ def test_crawl_runs_do_not_report_empty_imports_as_success(
         imported = db.scalar(select(Source))
         failures = list(db.scalars(select(AuditLog).where(AuditLog.action == "source.web_failed")))
         assert len(failures) == (2 if too_large else 1)
-        logs = list_logs(
-            user, wiki, db, category="error", source="all", date_from=None,
-            date_to=None, search=None, offset=0, limit=100,
-        )
-        assert any(entry["event"] == "source.web_failed" for entry in logs["items"])
         if imported_page:
             assert imported is not None
             assert imported.name == "Article title"

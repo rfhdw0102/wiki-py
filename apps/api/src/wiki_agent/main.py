@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from wiki_agent.api import (
     agents,
@@ -19,7 +20,6 @@ from wiki_agent.api import (
     browser_import,
     features,
     graph,
-    logs,
     models,
     questions,
     sources,
@@ -130,25 +130,28 @@ async def validation_error_response(
     return await request_validation_exception_handler(request, exc)
 
 
-@app.middleware("http")
-async def verify_csrf(
-    request: Request,
-    call_next: Callable[[Request], Awaitable[Response]],
-) -> Response:
-    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
-        uses_cookie_auth = bool(
-            request.cookies.get("access_token") or request.cookies.get("refresh_token")
-        )
-        uses_bearer_auth = request.headers.get("authorization", "").lower().startswith("bearer ")
-        if uses_cookie_auth and not uses_bearer_auth:
-            cookie_token = request.cookies.get("csrf_token")
-            header_token = request.headers.get("x-csrf-token")
-            if (
-                not cookie_token
-                or not header_token
-                or not secrets.compare_digest(cookie_token, header_token)
-            ):
-                return JSONResponse(status_code=403, content={"detail": "Invalid CSRF token"})
+def _check_csrf(request: Request) -> Response | None:
+    if request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
+        return None
+    uses_cookie_auth = bool(
+        request.cookies.get("access_token") or request.cookies.get("refresh_token")
+    )
+    uses_bearer_auth = request.headers.get("authorization", "").lower().startswith("bearer ")
+    if uses_cookie_auth and not uses_bearer_auth:
+        cookie_token = request.cookies.get("csrf_token")
+        header_token = request.headers.get("x-csrf-token")
+        if (
+            not cookie_token
+            or not header_token
+            or not secrets.compare_digest(cookie_token, header_token)
+        ):
+            return JSONResponse(status_code=403, content={"detail": "Invalid CSRF token"})
+    return None
+
+
+def _attach_request_context(request: Request) -> str:
+    request_id = request.headers.get("x-request-id") or new_id()
+    request.state.request_id = request_id
     token = request.cookies.get("access_token")
     authorization = request.headers.get("authorization", "")
     scheme, _, credentials = authorization.partition(" ")
@@ -157,17 +160,31 @@ async def verify_csrf(
     if token:
         with suppress(jwt.PyJWTError):
             request.state.user_id = decode_token(token, "access", settings)
+    return request_id
+
+
+@app.middleware("http")
+async def verify_csrf(
+    request: Request,
+    call_next: Callable[[Request], Awaitable[Response]],
+) -> Response:
+    csrf_error = _check_csrf(request)
+    if csrf_error is not None:
+        return csrf_error
+    request_id = _attach_request_context(request)
     try:
         response = await call_next(request)
     except Exception as exc:
-        record_api_error(request, type(exc).__name__, str(exc))
+        await run_in_threadpool(record_api_error, request, type(exc).__name__, str(exc))
         raise
+    response.headers.setdefault("X-Request-ID", request_id)
     if (
         response.status_code >= 400
         and request.method in {"POST", "PUT", "PATCH", "DELETE"}
         and not request.url.path.startswith("/api/v1/questions")
     ):
-        record_api_error(
+        await run_in_threadpool(
+            record_api_error,
             request,
             "HTTPError",
             f"API returned HTTP {response.status_code}",
@@ -205,7 +222,6 @@ app.include_router(questions.router, prefix="/api/v1")
 app.include_router(agents.router, prefix="/api/v1")
 app.include_router(graph.router, prefix="/api/v1")
 app.include_router(features.router, prefix="/api/v1")
-app.include_router(logs.router, prefix="/api/v1")
 
 
 @app.get("/health")
