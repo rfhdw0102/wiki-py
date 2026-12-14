@@ -6,6 +6,7 @@ import { createServer } from './server.js';
 
 async function main() {
   const { secret } = configuration();
+  const port = Number(process.env.PORT || 8080);
   const browser = await launchBrowser(new PublicFetcher());
   const manager = new SessionManager(browser);
   const server = createServer({ manager, secret });
@@ -14,14 +15,14 @@ async function main() {
   try {
     await new Promise((resolve, reject) => {
       server.once('error', reject);
-      server.listen(8080, '0.0.0.0', resolve);
+      server.listen(port, '0.0.0.0', resolve);
     });
   } catch (error) {
     clearInterval(sweep);
     await browser.close();
     throw error;
   }
-  console.info('Browser import service listening on port 8080.');
+  console.info(`Browser import service listening on port ${port}.`);
   let stopping = false;
   const stop = async () => {
     if (stopping) return;

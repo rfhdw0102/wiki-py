@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  api:
+    name: API (Ruff + Pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: uv sync --frozen --package llm-wiki-agent-api --dev
+      - name: Lint with Ruff
+        run: uv run ruff check apps/api/src apps/api/tests apps/api/migrations
+      - name: Run Pytest
+        run: uv run pytest apps/api/tests
+
+  web:
+    name: Web (Typecheck + Test + Build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck
+        run: pnpm lint:web
+      - name: Run tests
+        run: pnpm test:web
+      - name: Build user-web
+        run: pnpm build:web
+
+  browser-service:
+    name: Browser Service (Tests)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/browser-service
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: npm ci
+      - name: Run tests
+        run: npm test

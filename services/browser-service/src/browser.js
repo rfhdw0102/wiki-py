@@ -34,6 +34,9 @@ export async function launchBrowser(fetcher, browserType = chromium) {
   try {
     browser = await browserType.launch({
       headless: true,
+      ...(process.env.BROWSER_EXECUTABLE_PATH
+        ? { executablePath: process.env.BROWSER_EXECUTABLE_PATH }
+        : {}),
       env: chromiumEnvironment(runtime),
       proxy: { server: `http://127.0.0.1:${blocker.address().port}`, bypass: '<-loopback>' },
       args: [
