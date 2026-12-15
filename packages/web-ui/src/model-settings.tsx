@@ -19,7 +19,7 @@ import {
 import { type FormEvent, useCallback, useMemo, useState } from "react";
 import { api, type ModelKind, type ModelProfile } from "./api";
 import { useApiResource } from "./hooks";
-import { EmptyState, RequestState } from "./primitives";
+import { EmptyState, RequestState, Select } from "./primitives";
 
 type ModelForm = {
   name: string;
@@ -282,78 +282,11 @@ export function ModelSettings({ showHeading = true }: { showHeading?: boolean } 
         })}
       </div>
 
-      {activeKind === "embedding" ? (
-        <section className="settings-card">
-          <div className="settings-card-head">
-            <div>
-              <h2>向量索引状态</h2>
-              <p>模型分配或配置变化后，需要重建 Wiki 向量并回填原始资料向量。</p>
-            </div>
-          </div>
-          <RequestState
-            error={indexStatusError}
-            loading={indexStatusLoading}
-            onRetry={reloadIndexStatus}
-          />
-          {!indexStatusLoading && !indexStatusError && indexStatus ? (
-            <div className="embedding-maintenance">
-              <div className="embedding-maintenance-stats">
-                <span>Wiki 向量 <strong>{indexStatus.wiki_vector_count}/{indexStatus.wiki_document_count}</strong></span>
-                <span>Raw 向量 <strong>{indexStatus.raw_vector_count}/{indexStatus.raw_span_count}</strong></span>
-              </div>
-              {!indexStatus.assigned_embedding_profile_id ? (
-                <div className="embedding-maintenance-notice">
-                  请先在下方分配默认向量模型。
-                </div>
-              ) : (
-                <>
-                  {indexStatus.wiki_rebuild_required || indexStatus.raw_backfill_required ? (
-                    <div className="embedding-maintenance-notice">
-                      当前向量索引与已分配模型不完整或不一致，请执行对应维护操作。
-                    </div>
-                  ) : (
-                    <div className="embedding-maintenance-success">
-                      <Check size={15} /> 当前知识向量与已分配模型一致。
-                    </div>
-                  )}
-                  <div className="embedding-maintenance-actions">
-                    <button
-                      className="button button-secondary"
-                      disabled={maintenanceAction !== null || indexStatus.wiki_document_count === 0}
-                      onClick={() => void rebuildWikiIndex()}
-                      type="button"
-                    >
-                      <RefreshCw size={15} />
-                      {maintenanceAction === "wiki" ? "正在重建…" : "重建 Wiki 索引"}
-                    </button>
-                    <button
-                      className="button button-secondary"
-                      disabled={maintenanceAction !== null || indexStatus.raw_span_count === 0}
-                      onClick={() => void backfillRawEmbeddings()}
-                      type="button"
-                    >
-                      <HardDriveDownload size={15} />
-                      {maintenanceAction === "raw" ? "正在提交…" : "回填 Raw 向量"}
-                    </button>
-                  </div>
-                </>
-              )}
-              {maintenanceError ? (
-                <div className="settings-inline-error" role="alert">{maintenanceError}</div>
-              ) : null}
-              {maintenanceMessage ? (
-                <div className="embedding-maintenance-message" role="status">{maintenanceMessage}</div>
-              ) : null}
-            </div>
-          ) : null}
-        </section>
-      ) : null}
-
       <section className="settings-card">
         <div className="settings-card-head">
           <div>
             <h2>{MODEL_TYPES.find((item) => item.kind === activeKind)?.label}</h2>
-            <p>统一使用 OpenAI 兼容协议，API 密钥加密保存。</p>
+            <p>管理用于知识编译与问答的模型服务。</p>
           </div>
           <button className="button" onClick={openCreate} type="button">
             <Plus size={15} /> 添加配置
@@ -375,7 +308,6 @@ export function ModelSettings({ showHeading = true }: { showHeading?: boolean } 
                   <div className="model-config-main">
                     <div className="model-config-title">
                       <strong>{profile.name}</strong>
-                      <span>OpenAI 兼容</span>
                       {profile.enabled ? <i><Check size={11} /> 已启用</i> : null}
                     </div>
                     <p>{profile.model_name}</p>
@@ -406,23 +338,82 @@ export function ModelSettings({ showHeading = true }: { showHeading?: boolean } 
         </div>
         <div className="assignment-list">
           {PURPOSES[activeKind].map((purpose) => (
-            <label className="assignment-row" key={purpose.value}>
+            <div className="assignment-row" key={purpose.value}>
               <span><strong>{purpose.label}</strong><small>{purposeDescription(purpose.value)}</small></span>
-              <select
+              <Select
+                ariaLabel={`为${purpose.label}选择模型`}
+                className="assignment-select"
                 disabled={visibleProfiles.length === 0}
-                onChange={(event) => void assign(purpose.value, event.target.value)}
+                onChange={(nextValue) => void assign(purpose.value, nextValue)}
+                options={visibleProfiles
+                  .filter((profile) => profile.enabled)
+                  .map((profile) => ({
+                    value: profile.id,
+                    label: profile.name
+                  }))}
+                placeholder="选择模型"
                 value={assignmentMap.get(purpose.value) ?? ""}
-              >
-                <option value="" disabled>选择模型</option>
-                {visibleProfiles.filter((profile) => profile.enabled).map((profile) => (
-                  <option key={profile.id} value={profile.id}>{profile.name}</option>
-                ))}
-              </select>
-            </label>
+              />
+            </div>
           ))}
         </div>
         {assignmentError ? <div className="settings-inline-error">{assignmentError}</div> : null}
       </section>
+
+      {activeKind === "embedding" &&
+      !indexStatusLoading &&
+      !indexStatusError &&
+      indexStatus &&
+      indexStatus.assigned_embedding_profile_id &&
+      (indexStatus.wiki_rebuild_required ||
+        indexStatus.raw_backfill_required ||
+        Boolean(maintenanceError) ||
+        Boolean(maintenanceMessage)) ? (
+        <section className="settings-card">
+          <div className="settings-card-head">
+            <div>
+              <h2>向量索引维护</h2>
+              <p>检测到向量模型变更或历史文档缺失向量，可按需触发重建。</p>
+            </div>
+          </div>
+          <div className="embedding-maintenance">
+            <div className="embedding-maintenance-stats">
+              <span>Wiki 向量 <strong>{indexStatus.wiki_vector_count}/{indexStatus.wiki_document_count}</strong></span>
+              <span>原件向量 <strong>{indexStatus.raw_vector_count}/{indexStatus.raw_span_count}</strong></span>
+            </div>
+            <div className="embedding-maintenance-actions">
+              {indexStatus.wiki_rebuild_required ? (
+                <button
+                  className="button button-secondary"
+                  disabled={maintenanceAction !== null || indexStatus.wiki_document_count === 0}
+                  onClick={() => void rebuildWikiIndex()}
+                  type="button"
+                >
+                  <RefreshCw size={15} />
+                  {maintenanceAction === "wiki" ? "正在重建…" : "重建 Wiki 索引"}
+                </button>
+              ) : null}
+              {indexStatus.raw_backfill_required ? (
+                <button
+                  className="button button-secondary"
+                  disabled={maintenanceAction !== null || indexStatus.raw_span_count === 0}
+                  onClick={() => void backfillRawEmbeddings()}
+                  type="button"
+                >
+                  <HardDriveDownload size={15} />
+                  {maintenanceAction === "raw" ? "正在提交…" : "补充原件向量"}
+                </button>
+              ) : null}
+            </div>
+            {maintenanceError ? (
+              <div className="settings-inline-error" role="alert">{maintenanceError}</div>
+            ) : null}
+            {maintenanceMessage ? (
+              <div className="embedding-maintenance-message" role="status">{maintenanceMessage}</div>
+            ) : null}
+          </div>
+        </section>
+      ) : null}
 
       {showForm ? (
         <div className="settings-modal-backdrop" role="presentation" onMouseDown={() => setShowForm(false)}>
@@ -435,10 +426,6 @@ export function ModelSettings({ showHeading = true }: { showHeading?: boolean } 
               <button aria-label="关闭" onClick={() => setShowForm(false)} type="button"><X size={18} /></button>
             </div>
             <form className="settings-form" onSubmit={(event) => void save(event)}>
-              <div className="model-protocol-notice">
-                <Plug aria-hidden="true" size={16} />
-                <span>服务需要实现 OpenAI 兼容的 <code>GET /models</code> 接口。</span>
-              </div>
               <div className="settings-form-row">
                 <label className="field">配置名称<input disabled={saving || testing} onChange={(event) => updateForm({ name: event.target.value })} placeholder="例如：默认对话模型" required value={form.name} /></label>
                 <label className="field">模型名称<input disabled={saving || testing} onChange={(event) => updateForm({ model_name: event.target.value })} placeholder="例如：gpt-4.1-mini" required value={form.model_name} /></label>

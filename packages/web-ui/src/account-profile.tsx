@@ -164,12 +164,6 @@ export function AccountProfile({ showHeading = true }: { showHeading?: boolean }
       <RequestState error={error} loading={loading} onRetry={reload} />
       {currentUser ? (
         <>
-          {currentUser.must_change_password || !currentUser.email ? (
-            <div className="settings-card" role="status">
-              <h2>账号安全建议</h2>
-              <p>建议修改初始密码并绑定邮箱，方便保护账号和找回密码；这不是必做步骤，可随时继续使用其他功能。</p>
-            </div>
-          ) : null}
           <section className="settings-card profile-summary-card">
             <button
               aria-label="上传头像"
