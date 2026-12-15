@@ -12,12 +12,12 @@ export const metadata: Metadata = {
 };
 
 const navItems: NavItem[] = [
-  { href: "/wiki", label: "知识 Wiki" },
-  { href: "/sources", label: "文件导入" },
-  { href: "/conflicts", label: "审核冲突" },
-  { href: "/search", label: "知识问答" },
-  { href: "/schema", label: "知识规范" },
-  { href: "/logs", label: "运行日志" }
+  { href: "/wiki", label: "知识 Wiki", group: "primary" },
+  { href: "/search", label: "知识问答", group: "primary" },
+  { href: "/sources", label: "文件导入", group: "primary" },
+  { href: "/conflicts", label: "审核冲突", group: "primary" },
+  { href: "/schema", label: "知识规范", group: "secondary" },
+  { href: "/models", label: "模型配置", group: "secondary" }
 ];
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {

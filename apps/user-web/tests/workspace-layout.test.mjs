@@ -7,7 +7,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
 
-const navItems = ["/wiki", "/sources", "/conflicts", "/search", "/schema", "/logs"]
+const navItems = ["/wiki", "/sources", "/conflicts", "/search", "/schema"]
   .map((href) => ({ href, label: href }));
 const shellSource = readFileSync(
   new URL("../../../packages/web-ui/src/app-shell.tsx", import.meta.url), "utf8"

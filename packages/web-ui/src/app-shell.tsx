@@ -3,10 +3,12 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
-  BookOpen, ChevronRight, FileCheck2, Files, Library, MessageSquare,
-  Network, ScrollText, ShieldCheck, type LucideIcon
+  BookOpen, ChevronRight, Cpu, FileCheck2, Files, Library, MessageSquare,
+  Network, ShieldCheck, type LucideIcon
 } from "lucide-react";
 import {
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
   useCallback,
   useEffect,
@@ -24,6 +26,7 @@ import { ThemeToggle } from "./theme";
 export type NavItem = {
   href: string;
   label: string;
+  group?: "primary" | "secondary";
 };
 
 type AppShellProps = {
@@ -39,8 +42,14 @@ const NAV_ICONS: Record<string, LucideIcon> = {
   "/conflicts": FileCheck2,
   "/search": MessageSquare,
   "/schema": ShieldCheck,
-  "/logs": ScrollText
+  "/models": Cpu
 };
+
+const SIDEBAR_DEFAULT_WIDTH = 228;
+const SIDEBAR_MIN_WIDTH = 72;
+const SIDEBAR_MAX_WIDTH = 320;
+const SIDEBAR_COLLAPSE_THRESHOLD = 120;
+const SIDEBAR_WIDTH_KEY = "wiki-sidebar-width";
 
 export function AppShell({
   children,
@@ -51,11 +60,16 @@ export function AppShell({
   const router = useRouter();
   const [user, setUser] = useState<User | null>(null);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarWidth, setSidebarWidth] = useState(SIDEBAR_DEFAULT_WIDTH);
+  const [sidebarResizing, setSidebarResizing] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(!PUBLIC_AUTH_PATHS.has(pathname));
   const accountMenuRef = useRef<HTMLDivElement>(null);
-  const workspacePage = navItems.some((item) => item.href === pathname);
+  const sidebarCollapsed = sidebarWidth <= SIDEBAR_COLLAPSE_THRESHOLD;
+  const primaryNavItems = navItems.filter((item) => item.group !== "secondary");
+  const secondaryNavItems = navItems.filter((item) => item.group === "secondary");
+  const workspacePage =
+    primaryNavItems.some((item) => item.href === pathname) || pathname === "/schema";
 
   const checkAuth = useCallback(async (showLoading = true) => {
     if (showLoading) setCheckingAuth(true);
@@ -83,7 +97,12 @@ export function AppShell({
   }, [authError, checkAuth, pathname, user]);
 
   useEffect(() => {
-    setSidebarCollapsed(window.localStorage.getItem("wiki-sidebar-collapsed") === "true");
+    const savedWidth = Number(window.localStorage.getItem(SIDEBAR_WIDTH_KEY));
+    if (Number.isFinite(savedWidth) && savedWidth >= SIDEBAR_MIN_WIDTH && savedWidth <= SIDEBAR_MAX_WIDTH) {
+      setSidebarWidth(savedWidth);
+    } else if (window.localStorage.getItem("wiki-sidebar-collapsed") === "true") {
+      setSidebarWidth(SIDEBAR_MIN_WIDTH);
+    }
   }, []);
 
   useEffect(() => {
@@ -127,12 +146,30 @@ export function AppShell({
     }
   }
 
-  function toggleSidebar() {
-    setSidebarCollapsed((collapsed) => {
-      const nextValue = !collapsed;
-      window.localStorage.setItem("wiki-sidebar-collapsed", String(nextValue));
-      return nextValue;
-    });
+  function startSidebarResize(event: ReactPointerEvent<HTMLDivElement>) {
+    event.preventDefault();
+    setSidebarResizing(true);
+    let latestWidth = sidebarWidth;
+    function onMove(moveEvent: PointerEvent) {
+      const clamped = Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, moveEvent.clientX));
+      latestWidth = clamped <= SIDEBAR_COLLAPSE_THRESHOLD ? SIDEBAR_MIN_WIDTH : Math.round(clamped);
+      setSidebarWidth(latestWidth);
+    }
+    function onUp() {
+      setSidebarResizing(false);
+      window.localStorage.setItem(SIDEBAR_WIDTH_KEY, String(latestWidth));
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    }
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  }
+
+  function resetSidebarWidth() {
+    setSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+    window.localStorage.setItem(SIDEBAR_WIDTH_KEY, String(SIDEBAR_DEFAULT_WIDTH));
   }
 
   if (PUBLIC_AUTH_PATHS.has(pathname)) {
@@ -157,19 +194,26 @@ export function AppShell({
     );
   }
 
+  const accountName = user.username?.trim() || user.display_name;
+
   return (
     <div
       className="app-shell"
       data-sidebar-collapsed={sidebarCollapsed}
+      data-sidebar-resizing={sidebarResizing}
+      style={{ "--sidebar-width": `${sidebarWidth}px` } as CSSProperties}
     >
       <aside className="sidebar">
         <div className="brand">
-          <span aria-hidden="true" className="brand-mark product-symbol"><BookOpen size={21} /></span>
-          <strong className="brand-full">{productName}</strong>
+          <span aria-hidden="true" className="brand-mark product-symbol"><BookOpen size={18} strokeWidth={2.2} /></span>
+          <div className="brand-full">
+            <strong>{productName}</strong>
+            <span>AI 知识工作台</span>
+          </div>
         </div>
         <span className="nav-section-label">工作空间</span>
         <nav className="side-nav" aria-label="主导航">
-          {navItems.map((item) => {
+          {primaryNavItems.map((item) => {
             const active =
               item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
             const Icon = NAV_ICONS[item.href] ?? BookOpen;
@@ -183,28 +227,54 @@ export function AppShell({
                 title={item.label}
               >
                 <span className="nav-glyph" aria-hidden="true">
-                  <Icon size={19} strokeWidth={1.8} />
+                  <Icon size={17} strokeWidth={1.9} />
                 </span>
                 <span className="nav-label">{item.label}</span>
               </Link>
             );
           })}
         </nav>
-        <div className="sidebar-workspace" title="个人知识库">
-          <Library aria-hidden="true" size={20} />
-          <div><strong>个人知识库</strong><span>让知识持续生长</span></div>
-        </div>
-        <button
-          aria-label={sidebarCollapsed ? "展开左侧菜单" : "收起左侧菜单"}
-          className="sidebar-collapse-button"
-          onClick={toggleSidebar}
-          title={sidebarCollapsed ? "展开左侧菜单" : "收起左侧菜单"}
-          type="button"
-        >
-          <svg aria-hidden="true" fill="none" height="16" viewBox="0 0 16 16" width="16">
-            <path d="M10 3.5 5.5 8l4.5 4.5" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.5" />
-          </svg>
-        </button>
+        {secondaryNavItems.length > 0 ? (
+          <div className="sidebar-secondary">
+            <span className="nav-section-label">系统与配置</span>
+            <nav className="side-nav" aria-label="系统配置导航">
+              {secondaryNavItems.map((item) => {
+                const active =
+                  item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
+                const Icon = NAV_ICONS[item.href] ?? BookOpen;
+                return (
+                  <Link
+                    aria-current={active ? "page" : undefined}
+                    aria-label={item.label}
+                    className={active ? "nav-link nav-link-active" : "nav-link"}
+                    href={item.href}
+                    key={item.href}
+                    title={item.label}
+                  >
+                    <span className="nav-glyph" aria-hidden="true">
+                      <Icon size={17} strokeWidth={1.8} />
+                    </span>
+                    <span className="nav-label">{item.label}</span>
+                  </Link>
+                );
+              })}
+            </nav>
+          </div>
+        ) : (
+          <div className="sidebar-workspace" title="个人知识库">
+            <Library aria-hidden="true" size={18} />
+            <div><strong>个人知识库</strong><span>让知识持续生长</span></div>
+          </div>
+        )}
+        <div
+          aria-label="拖动调整左侧边栏宽度，双击恢复默认"
+          aria-orientation="vertical"
+          className="sidebar-resizer"
+          onDoubleClick={resetSidebarWidth}
+          onPointerDown={startSidebarResize}
+          role="separator"
+          title="拖动调整宽度，双击恢复默认"
+        />
       </aside>
       <div className={workspacePage ? "shell-content shell-workspace" : "shell-content"}>
         <header className="topbar">
@@ -217,7 +287,7 @@ export function AppShell({
           </div>
           <div className="topbar-actions">
             <ThemeToggle />
-            <span className="api-state">{user.display_name}</span>
+            <span className="api-state">{accountName}</span>
             <div className="account-menu" ref={accountMenuRef}>
               <button
                 aria-expanded={accountMenuOpen}
@@ -231,13 +301,13 @@ export function AppShell({
                 {user.avatar_url ? (
                   <img alt="" src={api.avatarUrl(user.updated_at)} />
                 ) : (
-                  initials(user.display_name)
+                  initials(accountName)
                 )}
               </button>
               {accountMenuOpen ? (
                 <div aria-label="账号菜单" className="account-dropdown" role="menu">
                   <div className="account-dropdown-user">
-                    <strong>{user.display_name}</strong>
+                    <strong>{accountName}</strong>
                     <span>{user.email ?? "未绑定邮箱"}</span>
                   </div>
                   <Link
@@ -269,17 +339,6 @@ export function AppShell({
             </div>
           </div>
         </header>
-        {user.must_change_password || !user.email ? (
-          <div className="form-notice security-recommendation" role="note">
-            <span>
-              安全建议：{[
-                ...(user.must_change_password ? ["修改初始密码"] : []),
-                ...(!user.email ? ["绑定邮箱，方便找回密码"] : [])
-              ].join("，")}。此步骤可选，不影响使用。
-            </span>
-            <Link href="/profile">前往个人信息</Link>
-          </div>
-        ) : null}
         <main
           className={workspacePage ? "main-content workspace-content" : "main-content"}
           data-page={pathname}
@@ -291,12 +350,7 @@ export function AppShell({
   );
 }
 
-function initials(displayName: string): string {
-  return displayName
-    .split(/\s+/)
-    .filter(Boolean)
-    .map((part) => part[0])
-    .join("")
-    .slice(0, 2)
-    .toUpperCase();
+function initials(name: string): string {
+  const first = Array.from(name.trim())[0];
+  return first ? first.toUpperCase() : "?";
 }
