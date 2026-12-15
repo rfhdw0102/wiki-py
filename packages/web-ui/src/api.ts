@@ -317,32 +317,6 @@ export interface ModelConnectionTestResult {
   latency_ms: number;
 }
 
-export interface RuntimeLog {
-  id: string;
-  actor_name: string;
-  category: "operation" | "error";
-  source: string;
-  event: string;
-  resource_type: string | null;
-  resource_id: string | null;
-  method: string | null;
-  path: string | null;
-  details: string | null;
-  created_at: string;
-  resource_name?: string;
-  source_saved?: boolean;
-  processing_status?: string;
-  page_count?: number;
-  related?: { label: string; href: string; kind: "source" | "page" }[];
-}
-
-export interface RuntimeLogPage {
-  items: RuntimeLog[];
-  total: number;
-  offset: number;
-  limit: number;
-}
-
 export interface WikiSchema {
   revision: string;
   content: string;
@@ -421,11 +395,29 @@ async function refreshSession(): Promise<boolean> {
   return refreshPromise;
 }
 
+const DEFAULT_TIMEOUT_MS = 30_000;
+const LONG_TIMEOUT_MS = 180_000;
+
+export interface PaginationParams {
+  offset?: number;
+  limit?: number;
+}
+
+function withPagination(path: string, pagination?: PaginationParams): string {
+  if (!pagination) return path;
+  const params = new URLSearchParams();
+  if (typeof pagination.offset === "number") params.set("offset", String(pagination.offset));
+  if (typeof pagination.limit === "number") params.set("limit", String(pagination.limit));
+  const query = params.toString();
+  return query ? `${path}?${query}` : path;
+}
+
 async function request<T>(
   path: string,
   init: RequestInit = {},
   retry = true,
-  responseType: "json" | "blob" | "stream" = "json"
+  responseType: "json" | "blob" | "stream" = "json",
+  timeoutMs: number | null = responseType === "stream" ? null : DEFAULT_TIMEOUT_MS
 ): Promise<T> {
   const method = (init.method ?? "GET").toUpperCase();
   const headers = new Headers(init.headers);
@@ -444,11 +436,42 @@ async function request<T>(
   const wikiId = getActiveWikiId();
   if (wikiId) headers.set("x-wiki-id", wikiId);
 
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    ...init,
-    credentials: "include",
-    headers
-  });
+  const controller = timeoutMs !== null ? new AbortController() : null;
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const externalSignal = init.signal;
+  const onExternalAbort = () => controller?.abort(externalSignal?.reason);
+  if (controller && timeoutMs !== null) {
+    if (externalSignal?.aborted) {
+      controller.abort(externalSignal.reason);
+    } else if (externalSignal) {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      ...init,
+      signal: controller ? controller.signal : init.signal,
+      credentials: "include",
+      headers
+    });
+  } catch (error) {
+    if (timedOut) {
+      throw new ApiError("请求超时，请检查网络或稍后重试。", 408, null);
+    }
+    throw error;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    if (controller && externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
+  }
 
   if (
     response.status === 401 &&
@@ -456,7 +479,7 @@ async function request<T>(
     (!path.startsWith("/auth/") || path === "/auth/me") &&
     (await refreshSession())
   ) {
-    return request<T>(path, init, false, responseType);
+    return request<T>(path, init, false, responseType, timeoutMs);
   }
 
   if (!response.ok) {
@@ -574,16 +597,23 @@ export const api = {
       method: "DELETE"
     }),
 
-  listSources: () => request<Source[]>("/sources"),
+  listSources: (pagination?: PaginationParams) =>
+    request<Source[]>(withPagination("/sources", pagination)),
   uploadSource: (file: File) => {
     const body = new FormData();
     body.append("file", file);
-    return request<SourceIngest>("/sources", { method: "POST", body });
+    return request<SourceIngest>("/sources", { method: "POST", body }, true, "json", LONG_TIMEOUT_MS);
   },
   uploadSourceBatch: (files: File[]) => {
     const body = new FormData();
     for (const file of files) body.append("files", file);
-    return request<SourceBatchIngest>("/sources/batch", { method: "POST", body });
+    return request<SourceBatchIngest>(
+      "/sources/batch",
+      { method: "POST", body },
+      true,
+      "json",
+      LONG_TIMEOUT_MS
+    );
   },
   compileSourceBatch: (sourceIds: string[]) =>
     request<AgentRun>("/sources/compile-batch", {
@@ -620,25 +650,37 @@ export const api = {
     request<WikiPage>(`/wiki/pages/${encodePath(path)}`),
   getWikiIndexStatus: () => request<WikiIndexStatus>("/wiki/index/status"),
   rebuildCurrentWikiIndex: () =>
-    request<WikiIndexStatus & { commit: string }>("/wiki/index/rebuild", {
-      method: "POST"
-    }),
+    request<WikiIndexStatus & { commit: string }>(
+      "/wiki/index/rebuild",
+      { method: "POST" },
+      true,
+      "json",
+      LONG_TIMEOUT_MS
+    ),
   searchWiki: (query: string) =>
     request<WikiSearchResponse>("/wiki/search", {
       method: "POST",
       body: json({ query })
     }),
   askWiki: (query: string, conversationId?: string, requestId?: string) =>
-    request<WikiQuestionSubmission>("/questions", {
-      method: "POST",
-      body: json({
-        query,
-        ...(conversationId ? { conversation_id: conversationId } : {}),
-        ...(requestId ? { request_id: requestId } : {})
-      })
-    }),
-  listQuestionConversations: () =>
-    request<WikiQuestionConversationSummary[]>("/questions/conversations"),
+    request<WikiQuestionSubmission>(
+      "/questions",
+      {
+        method: "POST",
+        body: json({
+          query,
+          ...(conversationId ? { conversation_id: conversationId } : {}),
+          ...(requestId ? { request_id: requestId } : {})
+        })
+      },
+      true,
+      "json",
+      LONG_TIMEOUT_MS
+    ),
+  listQuestionConversations: (pagination?: PaginationParams) =>
+    request<WikiQuestionConversationSummary[]>(
+      withPagination("/questions/conversations", pagination)
+    ),
   createQuestionConversation: () =>
     request<WikiQuestionConversationSummary>("/questions/conversations", {
       method: "POST"
@@ -668,24 +710,33 @@ export const api = {
       signal
     }),
   resumeQuestionRun: (id: string) =>
-    request<WikiQuestionSubmission>(`/questions/runs/${encodeURIComponent(id)}/resume`, {
-      method: "POST"
-    }),
+    request<WikiQuestionSubmission>(
+      `/questions/runs/${encodeURIComponent(id)}/resume`,
+      { method: "POST" },
+      true,
+      "json",
+      LONG_TIMEOUT_MS
+    ),
   listFeatures: () => request<FeatureFlag[]>("/features"),
 
-  listDrafts: () => request<Draft[]>("/drafts"),
+  listDrafts: (pagination?: PaginationParams) =>
+    request<Draft[]>(withPagination("/drafts", pagination)),
   publishDraft: (id: string, message = "") =>
-    request<Draft>(`/drafts/${encodeURIComponent(id)}/publish`, {
-      method: "POST",
-      body: json({ message })
-    }),
+    request<Draft>(
+      `/drafts/${encodeURIComponent(id)}/publish`,
+      { method: "POST", body: json({ message }) },
+      true,
+      "json",
+      LONG_TIMEOUT_MS
+    ),
   rejectDraft: (id: string, reason: string) =>
     request<void>(`/drafts/${encodeURIComponent(id)}/reject`, {
       method: "POST",
       body: json({ reason })
     }),
 
-  listRuns: () => request<AgentRun[]>("/agent/runs"),
+  listRuns: (pagination?: PaginationParams) =>
+    request<AgentRun[]>(withPagination("/agent/runs", pagination)),
   queueCompilation: (
     sourceRevisionId: string,
     publicationPolicy: "manual_review" | "low_risk_auto_publish"
@@ -782,26 +833,6 @@ export const api = {
 
   rebuildWikiIndex: () =>
     request<{ commit: string }>("/wiki/index/rebuild", { method: "POST" }),
-  listLogs: (filters: {
-    category: "all" | "operation" | "error";
-    source: string;
-    dateFrom: string;
-    dateTo: string;
-    search: string;
-    offset: number;
-    limit: number;
-  }) => {
-    const query = new URLSearchParams({
-      category: filters.category,
-      source: filters.source,
-      offset: String(filters.offset),
-      limit: String(filters.limit)
-    });
-    if (filters.dateFrom) query.set("date_from", filters.dateFrom);
-    if (filters.dateTo) query.set("date_to", filters.dateTo);
-    if (filters.search.trim()) query.set("search", filters.search.trim());
-    return request<RuntimeLogPage>(`/logs?${query.toString()}`);
-  },
   readSchema: () => request<WikiSchema>("/wiki/schema"),
   updateSchema: (baseCommit: string, content: string) =>
     request<WikiSchema>("/wiki/schema", {

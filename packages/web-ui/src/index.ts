@@ -30,8 +30,6 @@ export {
   type SourceRevision,
   type SourceSpan,
   type User,
-  type RuntimeLog,
-  type RuntimeLogPage,
   type WikiPage,
   type WikiPageSummary,
   type WikiGraph,
@@ -54,6 +52,8 @@ export { getActiveWikiId, setActiveWikiId } from "./api";
 export { useApiResource } from "./hooks";
 export { formatDateTime, formatLabel } from "./format";
 export {
+  CitationPopover,
+  type CitationPopoverAnchor,
   DataTable,
   EmptyState,
   PageHeader,
@@ -61,6 +61,8 @@ export {
   ProgressBar,
   RequestState,
   Section,
+  Select,
+  type SelectOption,
   StatCard,
   StatusBadge,
   type DataColumn,

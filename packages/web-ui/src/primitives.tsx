@@ -1,6 +1,259 @@
 "use client";
 
-import { type ReactNode, useId, useMemo, useState } from "react";
+import { Check, ChevronDown, Copy, X } from "lucide-react";
+import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
+
+export type CitationPopoverAnchor = {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+};
+
+export function CitationPopover({
+  anchor,
+  title,
+  loading,
+  error,
+  copyText,
+  onClose,
+  onRetry,
+  children
+}: {
+  anchor: CitationPopoverAnchor;
+  title: string;
+  loading?: boolean;
+  error?: string | null;
+  copyText?: string;
+  onClose: () => void;
+  onRetry?: () => void;
+  children: ReactNode;
+}) {
+  const cardRef = useRef<HTMLElement>(null);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    setCopied(false);
+  }, [title, copyText]);
+
+  useEffect(() => {
+    function handleOutside(event: MouseEvent) {
+      if (cardRef.current && !cardRef.current.contains(event.target as Node)) {
+        onClose();
+      }
+    }
+    function handleKey(event: KeyboardEvent) {
+      if (event.key === "Escape") onClose();
+    }
+    document.addEventListener("mousedown", handleOutside);
+    document.addEventListener("keydown", handleKey);
+    return () => {
+      document.removeEventListener("mousedown", handleOutside);
+      document.removeEventListener("keydown", handleKey);
+    };
+  }, [onClose]);
+
+  const cardWidth = Math.min(380, typeof window !== "undefined" ? window.innerWidth - 24 : 380);
+  const estimatedHeight = 260;
+  const centerX = (anchor.left + anchor.right) / 2;
+  const left =
+    typeof window !== "undefined"
+      ? Math.max(12, Math.min(window.innerWidth - cardWidth - 12, Math.round(centerX - cardWidth / 2)))
+      : 12;
+  const placeAbove = anchor.top > estimatedHeight + 16;
+  const style = placeAbove
+    ? {
+        left: `${left}px`,
+        bottom: `${Math.max(12, (typeof window !== "undefined" ? window.innerHeight : 800) - anchor.top + 10)}px`,
+        width: `${cardWidth}px`
+      }
+    : {
+        left: `${left}px`,
+        top: `${Math.round(anchor.bottom + 10)}px`,
+        width: `${cardWidth}px`
+      };
+
+  async function handleCopy() {
+    if (!copyText) return;
+    try {
+      await navigator.clipboard.writeText(copyText);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // Ignore clipboard permission errors.
+    }
+  }
+
+  return (
+    <section
+      aria-label={title}
+      className="citation-popover"
+      ref={cardRef}
+      role="dialog"
+      style={style}
+    >
+      <div className="citation-popover-head">
+        <strong title={title}>{title}</strong>
+        <button aria-label="关闭" className="citation-popover-close" onClick={onClose} type="button">
+          <X size={15} />
+        </button>
+      </div>
+      <div className="citation-popover-body">
+        {loading ? (
+          <div className="citation-popover-status">正在加载原文…</div>
+        ) : error ? (
+          <div className="citation-popover-error">
+            <span>{error}</span>
+            {onRetry ? (
+              <button onClick={onRetry} type="button">重试</button>
+            ) : null}
+          </div>
+        ) : (
+          children
+        )}
+      </div>
+      {copyText && !loading && !error ? (
+        <div className="citation-popover-foot">
+          <button className="citation-popover-copy" onClick={() => void handleCopy()} type="button">
+            {copied ? <Check size={13} /> : <Copy size={13} />}
+            <span>{copied ? "已复制" : "复制"}</span>
+          </button>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+export type SelectOption = {
+  value: string;
+  label: string;
+  disabled?: boolean;
+};
+
+export function Select({
+  value,
+  options,
+  onChange,
+  placeholder = "请选择",
+  disabled = false,
+  ariaLabel,
+  id,
+  className
+}: {
+  value: string;
+  options: SelectOption[];
+  onChange: (value: string) => void;
+  placeholder?: string;
+  disabled?: boolean;
+  ariaLabel?: string;
+  id?: string;
+  className?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [menuStyle, setMenuStyle] = useState<{ top: number; left: number; width: number } | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const listboxId = useId();
+  const selected = options.find((option) => option.value === value) ?? null;
+
+  useEffect(() => {
+    if (!open) return;
+    function updatePosition() {
+      const rect = triggerRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const estimatedHeight = Math.min(options.length * 36 + 12, 240);
+      const spaceBelow = window.innerHeight - rect.bottom - 12;
+      const top =
+        spaceBelow < estimatedHeight && rect.top > estimatedHeight + 12
+          ? rect.top - estimatedHeight - 6
+          : rect.bottom + 6;
+      setMenuStyle({ top, left: rect.left, width: rect.width });
+    }
+    updatePosition();
+    function closeOnOutsideClick(event: MouseEvent) {
+      if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    }
+    function closeOnKey(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    }
+    document.addEventListener("mousedown", closeOnOutsideClick);
+    document.addEventListener("keydown", closeOnKey);
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", updatePosition, true);
+    return () => {
+      document.removeEventListener("mousedown", closeOnOutsideClick);
+      document.removeEventListener("keydown", closeOnKey);
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", updatePosition, true);
+    };
+  }, [open, options.length]);
+
+  return (
+    <div className={className ? `ui-select ${className}` : "ui-select"} ref={rootRef}>
+      <button
+        aria-controls={open ? listboxId : undefined}
+        aria-expanded={open}
+        aria-haspopup="listbox"
+        aria-label={ariaLabel}
+        className={open ? "ui-select-trigger ui-select-trigger-open" : "ui-select-trigger"}
+        disabled={disabled}
+        id={id}
+        onClick={() => setOpen((current) => !current)}
+        ref={triggerRef}
+        type="button"
+      >
+        <span className={selected ? "ui-select-value" : "ui-select-placeholder"}>
+          {selected ? selected.label : placeholder}
+        </span>
+        <ChevronDown aria-hidden="true" className="ui-select-chevron" size={15} />
+      </button>
+      {open && menuStyle ? (
+        <div
+          aria-label={ariaLabel}
+          className="ui-select-menu"
+          id={listboxId}
+          role="listbox"
+          style={{
+            top: `${menuStyle.top}px`,
+            left: `${menuStyle.left}px`,
+            minWidth: `${menuStyle.width}px`
+          }}
+        >
+          {options.length === 0 ? (
+            <div className="ui-select-empty">暂无可选项</div>
+          ) : (
+            options.map((option) => {
+              const isSelected = option.value === value;
+              return (
+                <button
+                  aria-selected={isSelected}
+                  className={isSelected ? "ui-select-option ui-select-option-selected" : "ui-select-option"}
+                  disabled={option.disabled}
+                  key={option.value}
+                  onClick={() => {
+                    onChange(option.value);
+                    setOpen(false);
+                    triggerRef.current?.focus();
+                  }}
+                  role="option"
+                  type="button"
+                >
+                  <span>{option.label}</span>
+                  {isSelected ? <Check aria-hidden="true" size={14} /> : null}
+                </button>
+              );
+            })
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 export type StatusTone = "neutral" | "positive" | "warning" | "danger" | "info";
 
@@ -158,16 +411,17 @@ export function Pagination({
       >
         <span aria-hidden="true">›</span>
       </button>
-      <select
-        aria-label="每页条数"
+      <Select
+        ariaLabel="每页条数"
+        className="ui-select-compact"
         disabled={disabled}
-        onChange={(event) => onPageSizeChange(Number(event.target.value))}
-        value={pageSize}
-      >
-        {pageSizeOptions.map((size) => (
-          <option key={size} value={size}>{size} 条/页</option>
-        ))}
-      </select>
+        onChange={(nextValue) => onPageSizeChange(Number(nextValue))}
+        options={pageSizeOptions.map((size) => ({
+          value: String(size),
+          label: `${size} 条/页`
+        }))}
+        value={String(pageSize)}
+      />
     </nav>
   );
 }
@@ -273,18 +527,20 @@ export function DataTable<Row extends object>({
         <div className="table-pagination">
           <div className="table-page-size">
             <label htmlFor={pageSizeId}>每页</label>
-            <select
+            <Select
+              ariaLabel="每页显示条数"
+              className="ui-select-compact"
               id={pageSizeId}
-              onChange={(event) => {
-                setPageSize(Number(event.target.value));
+              onChange={(nextValue) => {
+                setPageSize(Number(nextValue));
                 setPage(1);
               }}
-              value={pageSize}
-            >
-              {availablePageSizes.map((size) => (
-                <option key={size} value={size}>{size} 条</option>
-              ))}
-            </select>
+              options={availablePageSizes.map((size) => ({
+                value: String(size),
+                label: `${size} 条`
+              }))}
+              value={String(pageSize)}
+            />
           </div>
           <span aria-live="polite">
             {filteredRows.length
