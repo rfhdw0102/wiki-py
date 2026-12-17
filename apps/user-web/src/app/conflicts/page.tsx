@@ -13,9 +13,21 @@ import {
   useApiResource
 } from "@wiki-agent/web-ui";
 import Link from "next/link";
-import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { sourceRunRevisionIds } from "../wiki/source-processing";
-import { draftCompilationRun, groupConflicts, openDrafts, reviewExplanationError, reviewFailureMessage, reviewReasons } from "./review";
+import {
+  cleanDraftTitle,
+  draftCompilationRun,
+  groupConflicts,
+  openDrafts,
+  parseDraftChange,
+  reviewExplanationError,
+  reviewFailureMessage,
+  reviewReasons,
+  summarizeDraftChanges
+} from "./review";
 
 export default function ConflictsPage() {
   const load = useCallback(async () => {
@@ -32,6 +44,9 @@ export default function ConflictsPage() {
   const reviewInFlight = useRef(false);
   const [reviewError, setReviewError] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ message: string; error: boolean } | null>(null);
+  const [activeTab, setActiveTab] = useState<"drafts" | "conflicts">("drafts");
+  const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
+  const [previewMode, setPreviewMode] = useState<"rich" | "raw">("rich");
 
   useEffect(() => {
     if (!reviewing || saving) return;
@@ -48,6 +63,8 @@ export default function ConflictsPage() {
     setExplanation("");
     setReviewError(null);
     setNotice(null);
+    setPreviewMode("rich");
+    setSelectedFilePath(Object.keys(draft.files)[0] ?? null);
   }
 
   async function submitReview(event: FormEvent<HTMLFormElement>) {
@@ -77,10 +94,6 @@ export default function ConflictsPage() {
         } : current);
       }
       setReviewing(null);
-      setNotice({
-        message: decision === "publish" ? "草稿已发布到当前 Wiki。" : "已拒绝发布，草稿、对应原件及处理记录已删除。",
-        error: false
-      });
       reload();
     } catch (cause) {
       if (cause instanceof ApiError && decision === "reject" &&
@@ -116,87 +129,127 @@ export default function ConflictsPage() {
   const reviewingRun = reviewing ? draftCompilationRun(reviewing, data?.runs ?? []) : undefined;
   const reviewingSourceCount = reviewingRun ? sourceRunRevisionIds(reviewingRun).length : 0;
   const reviewingBatch = reviewingRun?.input_json.batch === true || reviewingSourceCount > 1;
+  const parsedChanges = useMemo(
+    () =>
+      reviewing
+        ? Object.entries(reviewing.files).map(([path, content]) => parseDraftChange(path, content))
+        : [],
+    [reviewing]
+  );
+  const selectedChange =
+    parsedChanges.find((item) => item.path === selectedFilePath) ?? parsedChanges[0] ?? null;
+  const changeTitleByPath = useMemo(
+    () => new Map(parsedChanges.map((item) => [item.path, item.title])),
+    [parsedChanges]
+  );
   return (
     <>
-      {notice ? (
-        <div className={notice.error ? "review-notice review-notice-error" : "review-notice"}
-          role={notice.error ? "alert" : "status"}>
+      {notice?.error ? (
+        <div className="review-notice review-notice-error" role="alert">
           <span>{notice.message}</span>
           <button aria-label="关闭提示" onClick={() => setNotice(null)} type="button">×</button>
         </div>
       ) : null}
       <RequestState error={error} loading={loading && !data} onRetry={reload} />
       {!error && data ? (
-        <>
-          <Section
-            subtitle="只显示你在当前 Wiki 中尚未决定的草稿；发布或拒绝前请先查看变更内容。"
-            title={`我的待审核草稿${pending.length ? ` · ${pending.length}` : ""}`}
-          >
-            {pending.length === 0 ? (
-              <EmptyState title="暂无待审核草稿" description="需要人工确认的编译结果会出现在这里。" />
-            ) : (
-              <div className="review-list">
-                {pending.map((draft) => {
-                  const reasons = reviewReasons(draft, data.runs);
-                  const run = draftCompilationRun(draft, data.runs);
-                  const sourceCount = run ? sourceRunRevisionIds(run).length : 0;
-                  return (
-                    <article className="review-card" key={draft.id}>
+        <div className="conflicts-workspace">
+          <div className="conflicts-tabs" role="tablist" aria-label="审核与冲突视图">
+            <button
+              aria-selected={activeTab === "drafts"}
+              className={activeTab === "drafts" ? "conflicts-tab conflicts-tab-active" : "conflicts-tab"}
+              onClick={() => setActiveTab("drafts")}
+              role="tab"
+              type="button"
+            >
+              <span>待审核草稿</span>
+              <em>{pending.length}</em>
+            </button>
+            <button
+              aria-selected={activeTab === "conflicts"}
+              className={activeTab === "conflicts" ? "conflicts-tab conflicts-tab-active" : "conflicts-tab"}
+              onClick={() => setActiveTab("conflicts")}
+              role="tab"
+              type="button"
+            >
+              <span>已发布冲突</span>
+              <em>{conflicts.length}</em>
+            </button>
+          </div>
+          {activeTab === "drafts" ? (
+            <Section
+              subtitle="只显示你在当前 Wiki 中尚未决定的草稿；发布或拒绝前请先查看变更内容。"
+              title="我的待审核草稿"
+            >
+              {pending.length === 0 ? (
+                <EmptyState title="暂无待审核草稿" description="需要人工确认的编译结果会出现在这里。" />
+              ) : (
+                <div className="review-list">
+                  {pending.map((draft) => {
+                    const reasons = reviewReasons(draft, data.runs);
+                    const run = draftCompilationRun(draft, data.runs);
+                    const sourceCount = run ? sourceRunRevisionIds(run).length : 0;
+                    return (
+                      <article className="review-card" key={draft.id}>
+                        <div className="review-card-head">
+                          <div>
+                            <strong>{cleanDraftTitle(draft.title)}</strong>
+                            <small>
+                              创建于 {formatDateTime(draft.created_at)} · {Object.keys(draft.files).length} 篇知识变更
+                              {sourceCount ? ` · ${sourceCount} 份来源${run?.input_json.batch === true || sourceCount > 1 ? "（整批审核）" : ""}` : ""}
+                            </small>
+                          </div>
+                          <StatusBadge tone="warning">待审核</StatusBadge>
+                        </div>
+                        <p>{reasons.length ? reasons.join(" · ") : "此草稿需要你确认后才能发布。"}</p>
+                        <button className="button button-secondary" onClick={() => openReview(draft)} type="button">
+                          查看并审核
+                        </button>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </Section>
+          ) : (
+            <Section
+              subtitle="已发布但仍存在结论冲突的页面；草稿中的冲突请先在「待审核草稿」中审核。"
+              title="已发布的待处理冲突"
+            >
+              {conflicts.length === 0 ? (
+                <EmptyState title="暂无已发布的冲突页面" description="待审核草稿中的冲突不会在这里提前显示。" />
+              ) : (
+                <div className="review-list">
+                  {conflicts.map((group) => (
+                    <article className="review-card conflict-group" key={group.id}>
                       <div className="review-card-head">
                         <div>
-                          <strong>{draft.title}</strong>
-                          <small>
-                            创建于 {formatDateTime(draft.created_at)} · {Object.keys(draft.files).length} 个变更文件
-                            {sourceCount ? ` · ${sourceCount} 份来源${run?.input_json.batch === true || sourceCount > 1 ? "（整批统一审核）" : ""}` : ""}
-                          </small>
+                          <strong>{group.title}</strong>
+                          <small>{group.conflicts.length} 个冲突页面 · {group.sources.length} 个相关来源 · 更新于 {formatDateTime(group.updated)}</small>
                         </div>
-                        <StatusBadge tone="warning">待审核</StatusBadge>
+                        <StatusBadge tone="warning">{formatLabel("pending")}</StatusBadge>
                       </div>
-                      <p>{reasons.length ? reasons.join(" · ") : "此草稿需要你确认后才能发布。"}</p>
-                      <button className="button button-secondary" onClick={() => openReview(draft)} type="button">
-                        查看并审核
-                      </button>
+                      {group.sources.length ? (
+                        <div className="conflict-group-sources">
+                          <span>相关来源</span>
+                          <ul>{group.sources.map((path) => <li key={path}>
+                            <Link href={`/wiki?path=${encodeURIComponent(path)}`}>{path}</Link>
+                          </li>)}</ul>
+                        </div>
+                      ) : null}
+                      <ul className="conflict-group-pages">
+                        {group.conflicts.map((conflict) => <li key={conflict.path}>
+                          <Link href={`/wiki?path=${encodeURIComponent(conflict.path)}`}>
+                            {conflict.title}<small>{conflict.path}</small>
+                          </Link>
+                        </li>)}
+                      </ul>
                     </article>
-                  );
-                })}
-              </div>
-            )}
-          </Section>
-          <Section subtitle="已发布到当前 Wiki 的 pending/ 页面；草稿中的冲突请在上方先审核。" title="已发布的待处理冲突">
-            {conflicts.length === 0 ? (
-              <EmptyState title="暂无已发布的冲突页面" description="待审核草稿中的冲突不会在这里提前显示。" />
-            ) : (
-              <div className="review-list">
-                {conflicts.map((group) => (
-                  <article className="review-card conflict-group" key={group.id}>
-                    <div className="review-card-head">
-                      <div>
-                        <strong>{group.title}</strong>
-                        <small>{group.conflicts.length} 个冲突页面 · {group.sources.length} 个相关来源 · 更新于 {formatDateTime(group.updated)}</small>
-                      </div>
-                      <StatusBadge tone="warning">{formatLabel("pending")}</StatusBadge>
-                    </div>
-                    {group.sources.length ? (
-                      <div className="conflict-group-sources">
-                        <span>相关来源</span>
-                        <ul>{group.sources.map((path) => <li key={path}>
-                          <Link href={`/wiki?path=${encodeURIComponent(path)}`}>{path}</Link>
-                        </li>)}</ul>
-                      </div>
-                    ) : null}
-                    <ul className="conflict-group-pages">
-                      {group.conflicts.map((conflict) => <li key={conflict.path}>
-                        <Link href={`/wiki?path=${encodeURIComponent(conflict.path)}`}>
-                          {conflict.title}<small>{conflict.path}</small>
-                        </Link>
-                      </li>)}
-                    </ul>
-                  </article>
-                ))}
-              </div>
-            )}
-          </Section>
-        </>
+                  ))}
+                </div>
+              )}
+            </Section>
+          )}
+        </div>
       ) : null}
       {reviewing ? (
         <div className="settings-modal-backdrop" role="presentation"
@@ -206,68 +259,162 @@ export default function ConflictsPage() {
           <section
             aria-labelledby="review-draft-title"
             aria-modal="true"
-            className="settings-modal review-dialog"
+            className="settings-modal review-workbench"
             role="dialog"
           >
-            <div className="settings-modal-head">
+            <div className="review-workbench-head">
               <div>
-                <span className="eyebrow">个人 Wiki 草稿</span>
-                <h2 id="review-draft-title">审核“{reviewing.title}”</h2>
+                <h2 id="review-draft-title">{cleanDraftTitle(reviewing.title)}</h2>
+                <p>
+                  {summarizeDraftChanges(parsedChanges)}
+                  {reviewingBatch ? ` · 本批次共 ${reviewingSourceCount} 份来源` : ""}
+                </p>
               </div>
-              <button aria-label="关闭审核窗口" disabled={saving}
+              <button aria-label="关闭审核窗口" className="review-close-button" disabled={saving}
                 onClick={() => setReviewing(null)} type="button">×</button>
             </div>
-            <p className="review-intro">
-              {reviewingBatch
-                ? `此草稿包含同一批次的 ${reviewingSourceCount} 份来源，请检查下方全部变更文件。整批只能统一发布或拒绝；拒绝会删除本批次所有导入原件及处理记录。`
-                : "请检查全部变更文件及来源引用。发布会立即更新当前 Wiki；拒绝发布会删除此次草稿、对应原件及处理记录。"}
-            </p>
-            <div className="review-files">
-              {Object.entries(reviewing.files).map(([path, content]) => (
-                <details key={path}>
-                  <summary>{content === null ? "删除 · " : "更新 · "}{path}</summary>
-                  {content === null ? (
-                    <p>此变更会删除该 Wiki 页面。</p>
-                  ) : (
-                    <pre>{content}</pre>
-                  )}
-                </details>
-              ))}
+            <div className="review-workbench-body">
+              <aside className="review-file-nav" aria-label="变更页面列表">
+                {parsedChanges.map((item) => {
+                  const active = selectedChange?.path === item.path;
+                  return (
+                    <button
+                      aria-current={active ? "page" : undefined}
+                      className={active ? "review-file-item review-file-item-active" : "review-file-item"}
+                      key={item.path}
+                      onClick={() => setSelectedFilePath(item.path)}
+                      type="button"
+                    >
+                      <span className="review-file-title">{item.title}</span>
+                      <span className="review-file-meta">
+                        <span className={`review-kind-pill review-kind-${item.kind}`}>{item.kindLabel}</span>
+                        {item.action === "delete" ? <span className="review-action-delete">删除</span> : null}
+                      </span>
+                    </button>
+                  );
+                })}
+              </aside>
+              <div className="review-preview-pane">
+                {selectedChange ? (
+                  <>
+                    <div className="review-preview-head">
+                      <div className="review-preview-title">
+                        <strong>{selectedChange.title}</strong>
+                        <span className={`review-kind-pill review-kind-${selectedChange.kind}`}>
+                          {selectedChange.kindLabel}
+                        </span>
+                      </div>
+                      {selectedChange.action === "update" ? (
+                        <div className="wiki-reader-toolbar source-preview-mode-switch" role="group" aria-label="内容显示方式">
+                          <button
+                            aria-pressed={previewMode === "rich"}
+                            onClick={() => setPreviewMode("rich")}
+                            type="button"
+                          >
+                            阅读
+                          </button>
+                          <button
+                            aria-pressed={previewMode === "raw"}
+                            onClick={() => setPreviewMode("raw")}
+                            type="button"
+                          >
+                            源码
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
+                    <div className="review-preview-content">
+                      {selectedChange.action === "delete" ? (
+                        <div className="review-delete-notice">
+                          <strong>此操作将删除该页面</strong>
+                          <p>确认发布后，当前知识库中的「{selectedChange.title}」将被移除。</p>
+                        </div>
+                      ) : previewMode === "raw" ? (
+                        <pre className="wiki-markdown-source"><code>{selectedChange.raw}</code></pre>
+                      ) : (
+                        <>
+                          <div className="wiki-rendered">
+                            <ReactMarkdown remarkPlugins={[remarkGfm]}>{selectedChange.body}</ReactMarkdown>
+                          </div>
+                          {selectedChange.related.length > 0 || selectedChange.citationLabels.length > 0 ? (
+                            <div className="review-meta-footer">
+                              {selectedChange.related.length > 0 ? (
+                                <div className="review-meta-group">
+                                  <span>关联知识</span>
+                                  <div>
+                                    {selectedChange.related.map((rel) => (
+                                      <span className="review-meta-chip" key={rel}>
+                                        {changeTitleByPath.get(rel) ?? rel.split("/").pop()?.replace(/\.md$/i, "") ?? rel}
+                                      </span>
+                                    ))}
+                                  </div>
+                                </div>
+                              ) : null}
+                              {selectedChange.citationLabels.length > 0 ? (
+                                <div className="review-meta-group">
+                                  <span>引用依据</span>
+                                  <div>
+                                    {selectedChange.citationLabels.map((label) => (
+                                      <span className="review-meta-chip" key={label}>{label}</span>
+                                    ))}
+                                  </div>
+                                </div>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </>
+                      )}
+                    </div>
+                  </>
+                ) : null}
+              </div>
             </div>
-            <form className="settings-form review-decision" onSubmit={(event) => void submitReview(event)}>
+            <form className="review-workbench-footer" onSubmit={(event) => void submitReview(event)}>
               {decision === "reject" ? (
-                <p className="form-error" role="alert">
-                  {reviewingBatch
-                    ? `确认后将永久删除整批草稿、本批次全部 ${reviewingSourceCount} 份导入原件及处理记录，无法只拒绝某一份，且无法撤销。`
-                    : "确认后将永久删除此次草稿、对应导入原件及处理记录，无法撤销。"}
-                  不会删除其他资料或已发布的 Wiki 页面。
-                </p>
+                <div className="review-reject-panel">
+                  <p className="form-error" role="alert">
+                    {reviewingBatch
+                      ? `拒绝后将删除整批草稿及本批次全部 ${reviewingSourceCount} 份原件，无法撤销（不影响已发布内容）。`
+                      : "拒绝后将删除此次草稿及对应原件，无法撤销（不影响已发布内容）。"}
+                  </p>
+                  <textarea
+                    aria-label="拒绝原因"
+                    disabled={saving}
+                    maxLength={2000}
+                    minLength={3}
+                    onChange={(event) => setExplanation(event.target.value)}
+                    placeholder="填写拒绝发布的原因（至少 3 个字）…"
+                    required
+                    rows={2}
+                    value={explanation}
+                  />
+                </div>
               ) : null}
-              <label className="field">
-                {decision === "publish" ? "发布说明（可选）" : "拒绝原因"}
-                <textarea disabled={saving}
-                  maxLength={decision === "publish" ? 256 : 2000}
-                  minLength={decision === "reject" ? 3 : undefined}
-                  onChange={(event) => setExplanation(event.target.value)}
-                  placeholder={decision === "publish" ? "说明这次知识更新的内容，可留空" : "说明不发布的原因"}
-                  required={decision === "reject"} rows={3} value={explanation} />
-              </label>
               {reviewError ? <div className="form-error" role="alert">{reviewError}</div> : null}
-              <div className="settings-modal-actions">
-                <button className="button button-secondary" disabled={saving}
-                  onClick={() => setReviewing(null)} type="button">取消审核</button>
-                <button className="button button-danger-outline" disabled={saving}
+              <div className="review-footer-actions">
+                <button
+                  className="button button-danger-outline"
+                  disabled={saving}
                   onClick={() => {
                     setDecision(decision === "publish" ? "reject" : "publish");
                     setExplanation("");
                     setReviewError(null);
-                  }} type="button">
+                  }}
+                  type="button"
+                >
                   {decision === "publish" ? "拒绝发布" : "返回发布"}
                 </button>
-                <button className={decision === "publish" ? "button" : "button button-danger"}
-                  disabled={saving || reviewExplanationError(decision, explanation) !== null} type="submit">
-                  {saving ? "正在处理…" : decision === "publish" ? "确认发布" : "确认删除"}
-                </button>
+                <div className="review-footer-right">
+                  <button className="button button-secondary" disabled={saving}
+                    onClick={() => setReviewing(null)} type="button">取消</button>
+                  <button
+                    className={decision === "publish" ? "button" : "button button-danger"}
+                    disabled={saving || reviewExplanationError(decision, explanation) !== null}
+                    type="submit"
+                  >
+                    {saving ? "正在处理…" : decision === "publish" ? "确认发布" : "确认拒绝并删除"}
+                  </button>
+                </div>
               </div>
             </form>
           </section>
