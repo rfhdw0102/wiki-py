@@ -2,10 +2,9 @@
 
 import {
   RequestState,
-  StatusBadge,
   api,
-  formatDateTime,
   getActiveWikiId,
+  type ModelProfile,
   type WikiQuestionConversation,
   type WikiQuestionConversationSummary,
   useApiResource
@@ -58,11 +57,15 @@ function conversationTurns(conversation: WikiQuestionConversation): Conversation
   return turns;
 }
 
-const SUGGESTED_QUESTIONS = [
-  "总结当前知识库的核心内容",
-  "最近有哪些重要更新？",
-  "哪些结论存在证据不足？"
-];
+function stageLabel(stage?: string | null, status?: string | null): string {
+  const value = (stage || status || "").toLowerCase();
+  if (value === "resolving") return "正在理解问题…";
+  if (value === "retrieving") return "正在查阅知识库…";
+  if (value === "reranking") return "正在整理证据…";
+  if (value === "answering") return "正在生成回答…";
+  if (value === "queued" || value === "pending") return "正在排队处理…";
+  return "正在查阅知识库…";
+}
 
 export default function SearchPage() {
   const loadFeatures = useCallback(() => api.listFeatures(), []);
@@ -92,6 +95,13 @@ export default function SearchPage() {
   const [renameTitle, setRenameTitle] = useState("");
   const [renameError, setRenameError] = useState<string | null>(null);
   const [renaming, setRenaming] = useState(false);
+  const [historyMenuOpen, setHistoryMenuOpen] = useState(false);
+  const historyMenuRef = useRef<HTMLDivElement>(null);
+  const [chatModels, setChatModels] = useState<ModelProfile[]>([]);
+  const [answerModelId, setAnswerModelId] = useState<string | null>(null);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [switchingModel, setSwitchingModel] = useState(false);
+  const modelMenuRef = useRef<HTMLDivElement>(null);
   const renamingRef = useRef(false);
   const titleEditCancelledRef = useRef(false);
   const customTitlesRef = useRef(new Map<string, string>());
@@ -103,6 +113,7 @@ export default function SearchPage() {
   const postingRef = useRef(false);
   const switchingRef = useRef(true);
   const deletingRef = useRef(false);
+  const composingRef = useRef(false);
   const questionOperationRef = useRef<{
     turnId: string;
     operation: ReturnType<typeof createQuestionOperation>;
@@ -208,6 +219,82 @@ export default function SearchPage() {
     const container = chatMessagesRef.current;
     container?.scrollTo({ behavior: "smooth", top: container.scrollHeight });
   }, [turns]);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function loadAnswerModels() {
+      try {
+        const [profiles, assignments] = await Promise.all([
+          api.listModelProfiles(),
+          api.listModelAssignments()
+        ]);
+        if (cancelled) return;
+        const enabledChats = profiles.filter((item) => item.kind === "chat" && item.enabled);
+        setChatModels(enabledChats);
+        const assigned = assignments.find((item) => item.purpose === "answer")?.model_profile_id ?? null;
+        setAnswerModelId(assigned);
+      } catch {
+        // Ignore model picker preload errors; main question flow surfaces configuration issues.
+      }
+    }
+    void loadAnswerModels();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    function closeOnOutsideClick(event: MouseEvent) {
+      if (modelMenuRef.current && !modelMenuRef.current.contains(event.target as Node)) {
+        setModelMenuOpen(false);
+      }
+    }
+    function closeOnEscape(event: globalThis.KeyboardEvent) {
+      if (event.key === "Escape") setModelMenuOpen(false);
+    }
+    document.addEventListener("mousedown", closeOnOutsideClick);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("mousedown", closeOnOutsideClick);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [modelMenuOpen]);
+
+  async function selectAnswerModel(profileId: string) {
+    if (switchingModel || profileId === answerModelId) {
+      setModelMenuOpen(false);
+      return;
+    }
+    setSwitchingModel(true);
+    setModelMenuOpen(false);
+    try {
+      await api.updateModelAssignment("answer", profileId);
+      setAnswerModelId(profileId);
+    } catch (cause) {
+      setCopyError(cause instanceof Error ? cause.message : "切换模型失败，请重试。");
+    } finally {
+      setSwitchingModel(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!historyMenuOpen) return;
+    function closeOnOutsideClick(event: MouseEvent) {
+      if (historyMenuRef.current && !historyMenuRef.current.contains(event.target as Node)) {
+        setHistoryMenuOpen(false);
+      }
+    }
+    function closeOnEscape(event: globalThis.KeyboardEvent) {
+      if (event.key === "Escape") setHistoryMenuOpen(false);
+    }
+    document.addEventListener("mousedown", closeOnOutsideClick);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("mousedown", closeOnOutsideClick);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [historyMenuOpen]);
 
   useEffect(() => {
     if (!deleteTarget || deleting) return;
@@ -572,6 +659,9 @@ export default function SearchPage() {
   }
 
   function handleInputKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (composingRef.current || event.nativeEvent.isComposing || event.keyCode === 229) {
+      return;
+    }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       void submitQuery(input);
@@ -667,134 +757,182 @@ export default function SearchPage() {
       {storageError ? <div className="chat-error" role="alert">{storageError}</div> : null}
       <section className="chat-workspace" aria-label="知识问答对话">
         <div className="chat-body">
-          <nav aria-label="历史对话" className="chat-history">
-            <div className="chat-history-head">
-              <strong>历史对话</strong>
-              <button
-                aria-label={creating ? "正在创建新对话" : "新对话"}
-                className="chat-new-conversation"
-                disabled={!wikiId || deleting || creating || postingRef.current || historyLoading || !!historyError}
-                onClick={() => void startNewConversation()}
-                title="新对话"
-                type="button"
-              >
-                <span aria-hidden="true">{creating ? "…" : "+"}</span>
-              </button>
-            </div>
-            {historyError ? (
-              <div className="chat-error" role="alert">
-                {historyError}
-                <button
-                  disabled={loading || historyLoading}
-                  onClick={() => wikiId && void loadHistory(wikiId)}
-                  type="button"
-                >
-                  重试
-                </button>
-              </div>
-            ) : null}
-            {createError ? <div className="chat-error" role="alert">{createError}</div> : null}
-            {historyLoading ? <span role="status">正在加载对话…</span> : null}
-            {!historyLoading && !conversations.length ? <span>暂无历史对话</span> : null}
-            {conversations.map((conversation) => (
-              <div
-                className="chat-history-item"
-                key={conversation.id}
-              >
-                <button
-                  aria-current={activeConversationId === conversation.id ? "true" : undefined}
-                  className="chat-history-select"
-                  disabled={deleting || postingRef.current || historyLoading || renaming}
-                  onClick={() => void selectConversation(conversation.id)}
-                  title={conversation.title}
-                  type="button"
-                >
-                  <span className="chat-history-title">{conversation.title || "未命名对话"}</span>
-                  <time dateTime={conversation.updated_at}>{formatDateTime(conversation.updated_at)}</time>
-                </button>
-                <button
-                  aria-label={`删除对话：${conversation.title || "未命名对话"}`}
-                  className="chat-history-delete"
-                  disabled={deleting || loading || creating || historyLoading}
-                  onClick={() => {
-                    setDeleteError(null);
-                    setDeleteTarget(conversation);
-                  }}
-                  title="删除对话"
-                  type="button"
-                >
-                  <svg aria-hidden="true" fill="none" height="16" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.7" viewBox="0 0 24 24" width="16">
-                    <path d="M4 7h16M10 4h4m-8 3 1 13h10l1-13M10 11v6m4-6v6" />
-                  </svg>
-                </button>
-              </div>
-            ))}
-          </nav>
           <div className="chat-main">
             <header className="chat-conversation-head">
-              {renameTarget ? (
-                <input
-                  aria-label="对话名称"
-                  autoFocus
-                  className="chat-conversation-title-input"
-                  disabled={renaming}
-                  maxLength={120}
-                  onBlur={() => void saveConversationTitle()}
-                  onChange={(event) => setRenameTitle(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") {
-                      event.preventDefault();
-                      void saveConversationTitle();
-                    } else if (event.key === "Escape") {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      cancelTitleEdit();
-                    }
-                  }}
-                  value={renameTitle}
-                />
-              ) : activeConversationId ? (
+              <div className="chat-head-left">
+                {renameTarget ? (
+                  <input
+                    aria-label="对话名称"
+                    autoFocus
+                    className="chat-conversation-title-input"
+                    disabled={renaming}
+                    maxLength={120}
+                    onBlur={() => void saveConversationTitle()}
+                    onChange={(event) => setRenameTitle(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        void saveConversationTitle();
+                      } else if (event.key === "Escape") {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        cancelTitleEdit();
+                      }
+                    }}
+                    value={renameTitle}
+                  />
+                ) : activeConversationId ? (
+                  <button
+                    aria-label="修改当前对话名称"
+                    className="chat-conversation-title"
+                    disabled={creating || historyLoading || deleting}
+                    onClick={() => {
+                      const conversation = conversations.find((item) => item.id === activeConversationId);
+                      if (!conversation) return;
+                      titleEditCancelledRef.current = false;
+                      setRenameTarget(conversation);
+                      setRenameTitle(conversation.title);
+                      setRenameError(null);
+                    }}
+                    title="点击修改对话名称"
+                    type="button"
+                  >
+                    {conversations.find((item) => item.id === activeConversationId)?.title || "新对话"}
+                  </button>
+                ) : (
+                  <strong className="chat-conversation-title">新对话</strong>
+                )}
+                {renaming ? <span role="status">正在保存…</span> : null}
+                {renameError ? <div className="chat-error" role="alert">{renameError}</div> : null}
+                {createError ? <div className="chat-error" role="alert">{createError}</div> : null}
+              </div>
+              <div className="chat-head-actions">
+                <div className="chat-history-menu" ref={historyMenuRef}>
+                  <button
+                    aria-expanded={historyMenuOpen}
+                    aria-haspopup="menu"
+                    aria-label="历史对话"
+                    className={historyMenuOpen ? "chat-history-trigger chat-history-trigger-open" : "chat-history-trigger"}
+                    onClick={() => setHistoryMenuOpen((open) => !open)}
+                    title="历史对话"
+                    type="button"
+                  >
+                    <svg aria-hidden="true" fill="none" height="16" viewBox="0 0 18 18" width="16">
+                      <path
+                        d="M3.25 4.25h11.5a1.5 1.5 0 0 1 1.5 1.5v6.5a1.5 1.5 0 0 1-1.5 1.5H7.6l-3.1 2.25v-2.25H3.25a1.5 1.5 0 0 1-1.5-1.5v-6.5a1.5 1.5 0 0 1 1.5-1.5Z"
+                        stroke="currentColor"
+                        strokeLinejoin="round"
+                        strokeWidth="1.4"
+                      />
+                    </svg>
+                    <svg
+                      aria-hidden="true"
+                      className="chat-history-chevron"
+                      fill="none"
+                      height="13"
+                      viewBox="0 0 16 16"
+                      width="13"
+                    >
+                      <path
+                        d="M4.25 6.25 8 10l3.75-3.75"
+                        stroke="currentColor"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        strokeWidth="1.5"
+                      />
+                    </svg>
+                  </button>
+                  {historyMenuOpen ? (
+                    <nav aria-label="历史对话" className="chat-history-popover">
+                      {historyError ? (
+                        <div className="chat-error" role="alert">
+                          {historyError}
+                          <button
+                            disabled={loading || historyLoading}
+                            onClick={() => wikiId && void loadHistory(wikiId)}
+                            type="button"
+                          >
+                            重试
+                          </button>
+                        </div>
+                      ) : null}
+                      {historyLoading ? (
+                        <span className="chat-history-empty" role="status">正在加载对话…</span>
+                      ) : !conversations.length ? (
+                        <span className="chat-history-empty">暂无历史对话</span>
+                      ) : (
+                        conversations.map((conversation) => {
+                          const isActive = activeConversationId === conversation.id;
+                          return (
+                            <div
+                              className={isActive ? "chat-history-option chat-history-option-active" : "chat-history-option"}
+                              key={conversation.id}
+                            >
+                              <button
+                                aria-current={isActive ? "true" : undefined}
+                                className="chat-history-option-select"
+                                disabled={deleting || postingRef.current || historyLoading || renaming}
+                                onClick={() => {
+                                  setHistoryMenuOpen(false);
+                                  void selectConversation(conversation.id);
+                                }}
+                                title={conversation.title}
+                                type="button"
+                              >
+                                <svg aria-hidden="true" fill="none" height="14" viewBox="0 0 18 18" width="14">
+                                  <path
+                                    d="M3.25 4.25h11.5a1.5 1.5 0 0 1 1.5 1.5v6.5a1.5 1.5 0 0 1-1.5 1.5H7.6l-3.1 2.25v-2.25H3.25a1.5 1.5 0 0 1-1.5-1.5v-6.5a1.5 1.5 0 0 1 1.5-1.5Z"
+                                    stroke="currentColor"
+                                    strokeLinejoin="round"
+                                    strokeWidth="1.4"
+                                  />
+                                </svg>
+                                <span className="chat-history-title">{conversation.title || "未命名对话"}</span>
+                              </button>
+                              <button
+                                aria-label={`删除对话：${conversation.title || "未命名对话"}`}
+                                className="chat-history-delete"
+                                disabled={deleting || loading || creating || historyLoading}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  setHistoryMenuOpen(false);
+                                  setDeleteError(null);
+                                  setDeleteTarget(conversation);
+                                }}
+                                title="删除对话"
+                                type="button"
+                              >
+                                <svg aria-hidden="true" fill="none" height="14" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.7" viewBox="0 0 24 24" width="14">
+                                  <path d="M4 7h16M10 4h4m-8 3 1 13h10l1-13M10 11v6m4-6v6" />
+                                </svg>
+                              </button>
+                            </div>
+                          );
+                        })
+                      )}
+                    </nav>
+                  ) : null}
+                </div>
                 <button
-                  aria-label="修改当前对话名称"
-                  className="chat-conversation-title"
-                  disabled={creating || historyLoading || deleting}
+                  aria-label={creating ? "正在创建新对话" : "新对话"}
+                  className="chat-new-pill"
+                  disabled={!wikiId || deleting || creating || postingRef.current || historyLoading || !!historyError}
                   onClick={() => {
-                    const conversation = conversations.find((item) => item.id === activeConversationId);
-                    if (!conversation) return;
-                    titleEditCancelledRef.current = false;
-                    setRenameTarget(conversation);
-                    setRenameTitle(conversation.title);
-                    setRenameError(null);
+                    setHistoryMenuOpen(false);
+                    void startNewConversation();
                   }}
-                  title="点击修改对话名称"
                   type="button"
                 >
-                  {conversations.find((item) => item.id === activeConversationId)?.title || "新对话"}
+                  <span aria-hidden="true">{creating ? "…" : "+"}</span>
+                  <span>新对话</span>
                 </button>
-              ) : (
-                <strong className="chat-conversation-title">新对话</strong>
-              )}
-              {renaming ? <span role="status">正在保存…</span> : null}
-              {renameError ? <div className="chat-error" role="alert">{renameError}</div> : null}
+              </div>
             </header>
         <div className="chat-messages" aria-live="polite" ref={chatMessagesRef}>
           {turns.length === 0 ? (
             <div className="chat-welcome">
               <h2>有什么想从知识库中了解的？</h2>
               <p>我会优先使用 Wiki 中已经整理的知识，必要时追溯原始资料，并明确提示证据不足。</p>
-              <div className="suggested-questions">
-                {SUGGESTED_QUESTIONS.map((question) => (
-                  <button
-                    disabled={!questionsEnabled || loading || deleting || historyLoading || !!historyError}
-                    key={question}
-                    onClick={() => void submitQuery(question)}
-                    type="button"
-                  >
-                    {question}
-                    <span aria-hidden="true">→</span>
-                  </button>
-                ))}
-              </div>
             </div>
           ) : (
             turns.map((turn) => (
@@ -806,14 +944,23 @@ export default function SearchPage() {
                   </div>
                 ) : null}
                 <div className="chat-message chat-message-assistant">
-                  <div className="chat-avatar chat-avatar-assistant" aria-hidden="true">AI</div>
+                  <div className="chat-avatar chat-avatar-assistant" aria-hidden="true">
+                    <svg fill="none" height="16" viewBox="0 0 18 18" width="16">
+                      <path d="M9 1.75 10.65 6.35 15.25 8 10.65 9.65 9 14.25 7.35 9.65 2.75 8 7.35 6.35 9 1.75Z" stroke="currentColor" strokeLinejoin="round" strokeWidth="1.4" />
+                      <path d="M14.25 12.25 14.8 13.7 16.25 14.25 14.8 14.8 14.25 16.25 13.7 14.8 12.25 14.25 13.7 13.7 14.25 12.25Z" fill="currentColor" />
+                    </svg>
+                  </div>
                   <div className="chat-bubble chat-bubble-assistant">
+                    <div className="assistant-brand-label" aria-hidden="true">
+                      <svg fill="none" height="13" viewBox="0 0 18 18" width="13">
+                        <path d="M9 1.75 10.65 6.35 15.25 8 10.65 9.65 9 14.25 7.35 9.65 2.75 8 7.35 6.35 9 1.75Z" stroke="currentColor" strokeLinejoin="round" strokeWidth="1.5" />
+                      </svg>
+                      <span>智库 Wiki</span>
+                    </div>
                     {turn.loading ? (
                       <div className="assistant-thinking" role="status">
                         <span className="loading-dot" />
-                        {turn.status
-                          ? `${["queued", "pending"].includes(turn.status.toLowerCase()) ? "排队中" : "运行中"}：${turn.stage || turn.status}`
-                          : "正在查阅知识库…"}
+                        {stageLabel(turn.stage, turn.status)}
                       </div>
                     ) : null}
                     {turn.loading && !turn.answer && turn.preview ? (
@@ -873,17 +1020,6 @@ export default function SearchPage() {
                         恢复运行
                       </button>
                     ) : null}
-                    {(turn.loading || turn.runId) && !completedQuestion(turn.status ?? "")
-                      && !cancelledQuestion(turn.status ?? "") ? (
-                      <button
-                        disabled={!turn.runId || turn.cancelling || (loading && !turn.loading)}
-                        onClick={() => void cancelRun(turn)}
-                        title="停止后无法恢复此运行"
-                        type="button"
-                      >
-                        {turn.cancelling ? "正在停止…" : turn.runId ? "停止运行" : "等待运行登记…"}
-                      </button>
-                    ) : null}
                     {turn.cancelError ? (
                       <div className="chat-error" role="alert">停止请求失败：{turn.cancelError}。运行尚未确认停止，请重试。</div>
                     ) : null}
@@ -918,6 +1054,12 @@ export default function SearchPage() {
               aria-label="向知识库提问"
               disabled={!questionsEnabled || loading || deleting || historyLoading || !!historyError}
               onChange={(event) => setInput(event.target.value)}
+              onCompositionEnd={() => {
+                composingRef.current = false;
+              }}
+              onCompositionStart={() => {
+                composingRef.current = true;
+              }}
               onKeyDown={handleInputKeyDown}
               placeholder={
                 questionsEnabled
@@ -930,14 +1072,95 @@ export default function SearchPage() {
               value={input}
             />
             <div className="chat-composer-toolbar">
-              <button
-                aria-label="发送问题"
-                className="chat-send-button"
-                disabled={!input.trim() || loading || deleting || historyLoading || !!historyError || !questionsEnabled}
-                type="submit"
-              >
-                ↑
-              </button>
+              <div className="chat-model-picker" ref={modelMenuRef}>
+                <button
+                  aria-expanded={modelMenuOpen}
+                  aria-haspopup="listbox"
+                  aria-label="选择问答模型"
+                  className={modelMenuOpen ? "chat-model-trigger chat-model-trigger-open" : "chat-model-trigger"}
+                  disabled={switchingModel || loading}
+                  onClick={() => setModelMenuOpen((open) => !open)}
+                  type="button"
+                >
+                  <svg aria-hidden="true" fill="none" height="14" viewBox="0 0 18 18" width="14">
+                    <rect height="9.5" rx="2.5" stroke="currentColor" strokeWidth="1.4" width="12.5" x="2.75" y="5.25" />
+                    <path d="M9 2.25v3M6.5 9.75h.01M11.5 9.75h.01M1.25 10h1.5M15.25 10h1.5" stroke="currentColor" strokeLinecap="round" strokeWidth="1.5" />
+                  </svg>
+                  <span className="chat-model-name">
+                    {chatModels.find((item) => item.id === answerModelId)?.name
+                      ?? (chatModels.length ? "选择模型" : "未配置模型")}
+                  </span>
+                  <svg aria-hidden="true" className="chat-model-chevron" fill="none" height="12" viewBox="0 0 16 16" width="12">
+                    <path d="M4.25 6.25 8 10l3.75-3.75" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.5" />
+                  </svg>
+                </button>
+                {modelMenuOpen ? (
+                  <div aria-label="选择问答模型" className="chat-model-menu" role="listbox">
+                    {chatModels.length === 0 ? (
+                      <a className="chat-model-empty-link" href="/models">前往配置对话模型 →</a>
+                    ) : (
+                      chatModels.map((profile) => {
+                        const selected = profile.id === answerModelId;
+                        return (
+                          <button
+                            aria-selected={selected}
+                            className={selected ? "chat-model-option chat-model-option-selected" : "chat-model-option"}
+                            key={profile.id}
+                            onClick={() => void selectAnswerModel(profile.id)}
+                            role="option"
+                            type="button"
+                          >
+                            <div>
+                              <strong>{profile.name}</strong>
+                              <small>{profile.model_name}</small>
+                            </div>
+                            {selected ? (
+                              <svg aria-hidden="true" fill="none" height="14" viewBox="0 0 16 16" width="14">
+                                <path d="M3.5 8.5 6.5 11.5 12.5 4.75" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.7" />
+                              </svg>
+                            ) : null}
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                ) : null}
+              </div>
+              {(() => {
+                const runningTurn = turns.find(
+                  (turn) =>
+                    (turn.loading || turn.runId) &&
+                    !completedQuestion(turn.status ?? "") &&
+                    !cancelledQuestion(turn.status ?? "")
+                );
+                if (loading || runningTurn) {
+                  const canStop = Boolean(runningTurn?.runId && !runningTurn.cancelling);
+                  return (
+                    <button
+                      aria-label={runningTurn?.cancelling ? "正在停止" : "停止生成"}
+                      className="chat-send-button"
+                      disabled={!canStop}
+                      onClick={() => runningTurn && void cancelRun(runningTurn)}
+                      title={canStop ? "停止生成" : "正在准备…"}
+                      type="button"
+                    >
+                      <svg aria-hidden="true" fill="currentColor" height="11" viewBox="0 0 12 12" width="11">
+                        <rect height="10" rx="2" width="10" x="1" y="1" />
+                      </svg>
+                    </button>
+                  );
+                }
+                return (
+                  <button
+                    aria-label="发送问题"
+                    className="chat-send-button"
+                    disabled={!input.trim() || loading || deleting || historyLoading || !!historyError || !questionsEnabled}
+                    type="submit"
+                  >
+                    ↑
+                  </button>
+                );
+              })()}
             </div>
           </form>
           <p className="chat-disclaimer">Enter 发送，Shift + Enter 换行。回答可能存在遗漏，请结合引用来源判断。</p>
